@@ -415,6 +415,16 @@ exports `VAL` fields as `validation.<test>.<field>` and recognizes existing mode
 Modem fields are verified by MODEM PASS, independently of the overall validator
 outcome. Contradictory modem values remain unverified.
 
+The built-in J-Link validation transport finishes any nrfutil reset and waits
+for JLinkExe's prompt before starting JLinkRTTClientExe. This prevents the
+client from attaching to nrfutil's temporary RTT server during reset; configured
+RTT ports remain unchanged. RTT and custom validation-command output is read
+in bounded chunks. A line over 64 KiB is discarded through its next newline,
+with a diagnostic message, rather than raising an asyncio readline-limit error.
+Discarded output cannot satisfy a validation test: all required PASS records
+and the completion record must still arrive. Startup cancellation closes the
+J-Link processes and PTY before returning.
+
 Fields use lowercase dotted names. Use separate component keys such as
 `bluetooth.hardware_id` and `modem.hardware_id` for two parallel lanes. Capture
 values are strings on the wire, preserving leading zeroes and long identifiers.

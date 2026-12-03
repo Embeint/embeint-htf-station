@@ -5,7 +5,6 @@ import errno
 import os
 import pty
 import re
-import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,6 +19,8 @@ _INFUSE_LINE = re.compile(
     r"^(?P<time>\d+):(?P<test>[A-Z0-9_]+):(?P<level>[A-Z]+):(?P<payload>.*)$",
 )
 _SUCCESS_LINE = re.compile(r"Complete with (?P<passed>\d+)/(?P<total>\d+) passed")
+_MAX_OUTPUT_LINE_BYTES = 64 * 1024
+_OUTPUT_CHUNK_BYTES = 4096
 
 
 class InfuseValidationError(RuntimeError):
@@ -164,8 +165,8 @@ class CommandLineTransport:
         if self._process is None or self._process.stdout is None:
             raise InfuseValidationError("validation command did not provide stdout")
         yield f"running validation command: {' '.join(self._command)}"
-        while line := await self._process.stdout.readline():
-            yield line.decode("utf-8", errors="replace").rstrip()
+        async for line in _bounded_output_lines(self._process.stdout):
+            yield line
 
 
 class JLinkRttClientTransport:
@@ -188,6 +189,27 @@ class JLinkRttClientTransport:
         if self._settings.rtt_command:
             return self
         try:
+            if self._settings.reset_before_capture:
+                await self._reset_with_nrfutil()
+            self._setup_lines.append(f"RTT server starting: {' '.join(self.jlink_command())}")
+            master_fd, slave_fd = pty.openpty()
+            self._jlink_master_fd = master_fd
+            try:
+                self._jlink = await asyncio.create_subprocess_exec(
+                    *self.jlink_command(),
+                    stdin=slave_fd,
+                    stdout=slave_fd,
+                    stderr=slave_fd,
+                    start_new_session=True,
+                )
+            finally:
+                os.close(slave_fd)
+            self._setup_lines.extend(await asyncio.wait_for(
+                _wait_until_fd(master_fd, ("J-Link>",)),
+                timeout=30,
+            ))
+            # nrfutil's reset can briefly expose its own RTT server. Wait for
+            # our JLinkExe session before allowing the client to connect.
             self._client = await asyncio.create_subprocess_exec(
                 *self.rtt_client_command(),
                 stdout=asyncio.subprocess.PIPE,
@@ -196,28 +218,12 @@ class JLinkRttClientTransport:
             )
             self._client_stderr = asyncio.create_task(_discard_stderr(self._client))
             self._setup_lines.append(f"RTT client started: {' '.join(self.rtt_client_command())}")
-            if self._settings.reset_before_capture:
-                await self._reset_with_nrfutil()
-            master_fd, slave_fd = pty.openpty()
-            self._jlink_master_fd = master_fd
-            self._jlink = await asyncio.create_subprocess_exec(
-                *self.jlink_command(),
-                stdin=slave_fd,
-                stdout=slave_fd,
-                stderr=slave_fd,
-                start_new_session=True,
-            )
-            os.close(slave_fd)
-            self._setup_lines.extend(await asyncio.wait_for(
-                _wait_until_fd(master_fd, ("J-Link>",)),
-                timeout=30,
-            ))
             return self
         except TimeoutError as exc:
             await self.__aexit__(None, None, None)
             tail = " | ".join(self._setup_lines[-8:]) or "no JLinkExe output"
             raise InfuseValidationError(f"JLinkExe did not reach prompt within 30 seconds: {tail}") from exc
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.__aexit__(None, None, None)
             raise
 
@@ -277,9 +283,8 @@ class JLinkRttClientTransport:
 
         for line in self._setup_lines:
             yield line
-        while line := await self._client.stdout.readline():
-            decoded = line.decode("utf-8", errors="replace").rstrip()
-            yield decoded
+        async for line in _bounded_output_lines(self._client.stdout):
+            yield line
 
     async def _reset_with_nrfutil(self) -> None:
         reset_command = _nrfutil_reset_command(self._settings, self._programmers)
@@ -292,14 +297,11 @@ class JLinkRttClientTransport:
         )
         self._reset_stderr = asyncio.create_task(_discard_stderr(self._reset_process))
         if self._reset_process.stdout is not None:
-            while line := await self._reset_process.stdout.readline():
-                self._setup_lines.append(line.decode("utf-8", errors="replace").rstrip())
+            async for line in _bounded_output_lines(self._reset_process.stdout):
+                self._setup_lines.append(line)
         exit_code = await self._reset_process.wait()
         if exit_code != 0:
             raise InfuseValidationError(f"nrfutil reset exited with status {exit_code}")
-        # Give JLinkRTTClientExe a short window to enter its reconnect loop before the RTT server starts.
-        await asyncio.to_thread(time.sleep, 0.2)
-        self._setup_lines.append(f"RTT server starting: {' '.join(self.jlink_command())}")
 
 
 def parse_infuse_line(line: str, state: InfuseValidationState) -> None:
@@ -341,11 +343,37 @@ def parse_infuse_line(line: str, state: InfuseValidationState) -> None:
             state.success_total = int(success.group("total"))
 
 
+async def _bounded_output_lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
+    """Discard an oversized frame through its newline without parsing a suffix.
+
+    Preserve the old 64 KiB line bound, but consume in small chunks instead of
+    letting StreamReader.readline raise ValueError on malformed RTT output.
+    """
+    pending = bytearray()
+    dropping = False
+    while chunk := await stream.read(_OUTPUT_CHUNK_BYTES):
+        pieces = chunk.split(b"\n")
+        for index, piece in enumerate(pieces):
+            if not dropping:
+                pending.extend(piece)
+                if len(pending) > _MAX_OUTPUT_LINE_BYTES:
+                    pending.clear()
+                    dropping = True
+                    yield "Validation output: discarded oversized line; waiting for the next newline"
+            if index < len(pieces) - 1:
+                if not dropping:
+                    yield pending.decode("utf-8", errors="replace").rstrip()
+                pending.clear()
+                dropping = False
+    if pending and not dropping:
+        yield pending.decode("utf-8", errors="replace").rstrip()
+
+
 async def _discard_stderr(process: asyncio.subprocess.Process) -> None:
     if process.stderr is None:
         return
-    while line := await process.stderr.readline():
-        _ = line
+    while await process.stderr.read(_OUTPUT_CHUNK_BYTES):
+        pass
 
 
 async def _wait_until(
