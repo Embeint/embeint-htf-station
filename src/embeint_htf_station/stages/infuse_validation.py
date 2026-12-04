@@ -455,11 +455,15 @@ def _validate_infuse_state(state: InfuseValidationState, settings: StageSettings
     if state.success_passed != state.success_total:
         raise InfuseValidationError(f"Infuse reported {state.success_passed}/{state.success_total} passed")
 
-    missing = sorted(state.required_tests - state.passed_tests)
+    policy = settings.validation_policy
+    substitution = set(policy.manual_pass_substitution) if policy else set()
+    missing = sorted(state.required_tests - state.passed_tests - substitution)
     if missing:
         raise InfuseValidationError(f"required Infuse tests did not pass: {', '.join(missing)}")
 
     if settings.number_of_tests is not None and settings.number_of_tests != state.success_total:
+        if policy:
+            raise InfuseValidationError("Infuse completion count does not match the pinned validation policy")
         # Keep this non-fatal while validation configs are settling; the firmware output is the source of truth.
         return
 

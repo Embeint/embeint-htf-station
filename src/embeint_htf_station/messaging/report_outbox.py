@@ -81,7 +81,7 @@ class ReportOutbox:
             try:
                 content = json.loads(path.read_text())
                 if not isinstance(content, dict) or content.get("topic") not in {
-                    f"{self.topic_prefix}/stage", f"{self.topic_prefix}/result",
+                    f"{self.topic_prefix}/stage", f"{self.topic_prefix}/result", f"{self.topic_prefix}/interaction",
                 } or not isinstance(content.get("payload"), str):
                     raise ValueError("invalid report record")
                 envelope = json.loads(content["payload"])
@@ -97,6 +97,14 @@ class ReportOutbox:
 
     def pending(self) -> list[tuple[str, str]]:
         return [(content["topic"], content["payload"]) for _, content in self._records()]
+
+    async def wait_accepted(self, delivery_id: str) -> None:
+        """Barrier before opening an interaction on a separately delivered topic."""
+        name = f"{UUID(delivery_id)}.json"
+        while (self.directory / name).exists() or (self.directory / "deferred" / name).exists():
+            await asyncio.sleep(0.1)
+        if (self.directory / "rejected" / name).exists():
+            raise RuntimeError("Server rejected the stage execution report")
 
     def _promote_deferred(self) -> None:
         available = self.ACTIVE_LIMIT - len(list(self.directory.glob("*.json")))

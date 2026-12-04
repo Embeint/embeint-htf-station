@@ -1,7 +1,7 @@
 asyncapi: 3.0.0
 info:
   title: Embeint HTF MQTT
-  version: 0.3.0
+  version: 0.4.0
   description: Station <-> server MQTT wire protocol.
 
 servers:
@@ -10,6 +10,14 @@ servers:
     protocol: mqtt
 
 channels:
+  stationInteraction:
+    address: htf/v1/{orgId}/{stationId}/interaction
+    parameters:
+      orgId: { description: Org UUID }
+      stationId: { description: Station UUID }
+    messages:
+      interaction:
+        $ref: "#/components/messages/OperatorInteraction"
   stationHeartbeat:
     address: htf/v1/{orgId}/{stationId}/heartbeat
     parameters:
@@ -58,6 +66,10 @@ channels:
         $ref: "#/components/messages/Command"
 
 operations:
+  publishInteraction:
+    action: send
+    channel:
+      $ref: "#/channels/stationInteraction"
   publishHeartbeat:
     action: send
     channel:
@@ -81,6 +93,10 @@ operations:
 
 components:
   messages:
+    OperatorInteraction:
+      name: OperatorInteraction
+      payload:
+        $ref: "#/components/schemas/OperatorInteraction"
     Heartbeat:
       name: Heartbeat
       payload:
@@ -103,6 +119,101 @@ components:
         $ref: "#/components/schemas/Command"
 
   schemas:
+    OperatorEventAcknowledgement:
+      type: object
+      description: operator-event-ack payload; retryable keeps the original event queued. Final acknowledgement stops its retry.
+      required: [deliveryId, epochId, accepted]
+      properties:
+        deliveryId: { type: string, format: uuid }
+        epochId: { type: string, format: uuid }
+        accepted: { type: boolean }
+        retryable: { type: boolean }
+        reason: { type: string }
+    OperatorPromptResponse:
+      type: object
+      description: operator-prompt-response payload. Receipt never authorizes hardware; request consumption first.
+      required: [identity, responseId, choiceId, controlVersion]
+      properties:
+        identity: { $ref: "#/components/schemas/OperatorInteractionIdentity" }
+        responseId: { type: string, format: uuid }
+        choiceId: { type: string }
+        controlVersion: { type: integer }
+    OperatorPromptConsumeResult:
+      type: object
+      description: operator-prompt-consume-result payload. Only a matching granted result resolves a registered waiter.
+      required: [deliveryId, epochId]
+      properties:
+        deliveryId: { type: string, format: uuid }
+        epochId: { type: string, format: uuid }
+        identity: { $ref: "#/components/schemas/OperatorInteractionIdentity" }
+        responseId: { type: string, format: uuid }
+        choiceId: { type: string }
+        controlVersion: { type: integer }
+        granted: { type: boolean }
+        retryable: { type: boolean }
+        reason: { type: string }
+    OperatorPromptCancellation:
+      type: object
+      description: operator-prompt-cancel payload; closes only this exact waiter and never approves.
+      required: [identity, controlVersion, reason]
+      properties:
+        identity: { $ref: "#/components/schemas/OperatorInteractionIdentity" }
+        controlVersion: { type: integer }
+        reason: { type: string }
+    ProductionCompletionFacts:
+      type: object
+      required: [confirmedInfuseId, hardwareId, provisioningStageIndex, flashStageIndex, commitStageIndex, confirmedIdObservationId, hardwareObservationId, flashObservationId, commitObservationId, firmwareId, firmwareSha256, commitReceipt, provisioningEvidence, storageSha256, preFlashObservationId, postFlashObservationId]
+      properties:
+        confirmedInfuseId: { type: string }
+        hardwareId: { type: string }
+        provisioningStageIndex: { type: integer }
+        flashStageIndex: { type: integer }
+        commitStageIndex: { type: integer }
+        confirmedIdObservationId: { type: string, format: uuid }
+        hardwareObservationId: { type: string, format: uuid }
+        flashObservationId: { type: string, format: uuid }
+        commitObservationId: { type: string, format: uuid }
+        firmwareId: { type: string, format: uuid }
+        firmwareSha256: { type: string }
+        commitReceipt: { type: string }
+        provisioningEvidence: { type: string, enum: [infuse-cli-confirmation] }
+        storageSha256: { type: string }
+        preFlashObservationId: { type: string, format: uuid }
+        postFlashObservationId: { type: string, format: uuid }
+    OperatorInteractionIdentity:
+      type: object
+      required: [orgId, stationId, runId, lane, configRevision, executionId, stageExecutionId, stageIndex, promptKey, promptId, attempt]
+      properties:
+        orgId: { type: string, format: uuid }
+        stationId: { type: string, format: uuid }
+        runId: { type: string, format: uuid }
+        lane: { type: string }
+        configRevision: { type: integer }
+        executionId: { type: string, format: uuid }
+        stageExecutionId: { type: string, format: uuid }
+        stageIndex: { type: integer }
+        promptKey: { type: string }
+        promptId: { type: string, format: uuid }
+        attempt: { type: integer }
+    OperatorInteraction:
+      type: object
+      required: [deliveryId, epochId, kind]
+      properties:
+        deliveryId: { type: string, format: uuid }
+        epochId: { type: string, format: uuid }
+        kind:
+          type: string
+          enum: [epoch-register, epoch-heartbeat, operator-prompt-opened, operator-prompt-consume-requested, operator-prompt-cancelled, command-applied]
+        capabilities:
+          type: array
+          items: { type: string }
+        waiting:
+          type: array
+          items: { $ref: "#/components/schemas/OperatorInteractionIdentity" }
+        identity: { $ref: "#/components/schemas/OperatorInteractionIdentity" }
+        responseId: { type: string, format: uuid, nullable: true }
+        controlVersion: { type: integer, nullable: true }
+        commandId: { type: string, format: uuid, nullable: true }
     Heartbeat:
       type: object
       required: [ts, status, activeLanes]
@@ -189,6 +300,9 @@ components:
       type: object
       required: [ts, lane, dutId, outcome, startedAt, finishedAt]
       properties:
+        executionId: { type: string, format: uuid, nullable: true }
+        epochId: { type: string, format: uuid, nullable: true }
+        completionFacts: { $ref: "#/components/schemas/ProductionCompletionFacts" }
         deliveryId:
           type: string
           format: uuid
@@ -244,6 +358,9 @@ components:
       type: object
       required: [ts, lane, index, name, status]
       properties:
+        executionId: { type: string, format: uuid, nullable: true }
+        stageExecutionId: { type: string, format: uuid, nullable: true }
+        epochId: { type: string, format: uuid, nullable: true }
         deliveryId:
           type: string
           format: uuid
@@ -282,11 +399,14 @@ components:
           format: uuid
         kind:
           type: string
-          enum: [run-plan, run-batch, abort-run, reboot, ack-report]
+          enum: [run-plan, run-batch, abort-run, reboot, ack-report, operator-event-ack, operator-prompt-response, operator-prompt-consume-result, operator-prompt-cancel]
         payload:
           type: object
           description: >-
             ack-report carries deliveryId, status (accepted or rejected), and an optional
             reason. Missing status means accepted for compatibility. Only permanent
             validation errors are rejected; operational failures remain retryable.
+            Operator command payloads use OperatorEventAcknowledgement,
+            OperatorPromptResponse, OperatorPromptConsumeResult and OperatorPromptCancellation
+            according to kind. See protocol/operator-interactions.md for application receipts.
           additionalProperties: true

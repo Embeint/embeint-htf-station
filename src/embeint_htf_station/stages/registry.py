@@ -13,8 +13,10 @@ StageFactory = Callable[[StageSettings], Stage]
 
 
 def default_stage_factories() -> dict[str, StageFactory]:
+    from embeint_htf_station.stages.operator_prompt import OperatorPromptStage
     return {
         "print": PrintStage,
+        "operator_prompt": OperatorPromptStage,
     }
 
 
@@ -37,7 +39,7 @@ class _ConfiguredStage:
         try:
             data = self._settings.model_dump(by_alias=True)
             # Identity, routing, dependency and lock names remain static.
-            static = {"name", "kind", "programmer", "after", "locks", "variables", "required_secrets"}
+            static = {"name", "kind", "programmer", "after", "locks", "variables", "required_secrets", "prompt", "validation_policy"}
             if self._settings.kind == "print":
                 static.add("message")  # PrintStage also supports direct use.
             resolved = {key: value if key in static else resolve_value(value, context) for key, value in data.items()}

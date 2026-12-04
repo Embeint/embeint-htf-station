@@ -30,6 +30,77 @@ class TestResultStagesItem(ContractModel):
     started_at: datetime = Field(alias="startedAt")
     finished_at: datetime = Field(alias="finishedAt")
 
+class OperatorEventAcknowledgement(ContractModel):
+    delivery_id: UUID = Field(alias="deliveryId")
+    epoch_id: UUID = Field(alias="epochId")
+    accepted: bool = Field(...)
+    retryable: bool | None = Field(default=None, alias="retryable")
+    reason: str | None = Field(default=None, alias="reason")
+
+class OperatorPromptResponse(ContractModel):
+    identity: OperatorInteractionIdentity = Field(...)
+    response_id: UUID = Field(alias="responseId")
+    choice_id: str = Field(alias="choiceId")
+    control_version: int = Field(alias="controlVersion")
+
+class OperatorPromptConsumeResult(ContractModel):
+    delivery_id: UUID = Field(alias="deliveryId")
+    epoch_id: UUID = Field(alias="epochId")
+    identity: OperatorInteractionIdentity | None = Field(default=None, alias="identity")
+    response_id: UUID | None = Field(default=None, alias="responseId")
+    choice_id: str | None = Field(default=None, alias="choiceId")
+    control_version: int | None = Field(default=None, alias="controlVersion")
+    granted: bool | None = Field(default=None, alias="granted")
+    retryable: bool | None = Field(default=None, alias="retryable")
+    reason: str | None = Field(default=None, alias="reason")
+
+class OperatorPromptCancellation(ContractModel):
+    identity: OperatorInteractionIdentity = Field(...)
+    control_version: int = Field(alias="controlVersion")
+    reason: str = Field(...)
+
+class ProductionCompletionFacts(ContractModel):
+    confirmed_infuse_id: str = Field(alias="confirmedInfuseId")
+    hardware_id: str = Field(alias="hardwareId")
+    provisioning_stage_index: int = Field(alias="provisioningStageIndex")
+    flash_stage_index: int = Field(alias="flashStageIndex")
+    commit_stage_index: int = Field(alias="commitStageIndex")
+    confirmed_id_observation_id: UUID = Field(alias="confirmedIdObservationId")
+    hardware_observation_id: UUID = Field(alias="hardwareObservationId")
+    flash_observation_id: UUID = Field(alias="flashObservationId")
+    commit_observation_id: UUID = Field(alias="commitObservationId")
+    firmware_id: UUID = Field(alias="firmwareId")
+    firmware_sha256: str = Field(alias="firmwareSha256")
+    commit_receipt: str = Field(alias="commitReceipt")
+    provisioning_evidence: Literal['infuse-cli-confirmation'] = Field(alias="provisioningEvidence")
+    storage_sha256: str = Field(alias="storageSha256")
+    pre_flash_observation_id: UUID = Field(alias="preFlashObservationId")
+    post_flash_observation_id: UUID = Field(alias="postFlashObservationId")
+
+class OperatorInteractionIdentity(ContractModel):
+    org_id: UUID = Field(alias="orgId")
+    station_id: UUID = Field(alias="stationId")
+    run_id: UUID = Field(alias="runId")
+    lane: str = Field(...)
+    config_revision: int = Field(alias="configRevision")
+    execution_id: UUID = Field(alias="executionId")
+    stage_execution_id: UUID = Field(alias="stageExecutionId")
+    stage_index: int = Field(alias="stageIndex")
+    prompt_key: str = Field(alias="promptKey")
+    prompt_id: UUID = Field(alias="promptId")
+    attempt: int = Field(...)
+
+class OperatorInteraction(ContractModel):
+    delivery_id: UUID = Field(alias="deliveryId")
+    epoch_id: UUID = Field(alias="epochId")
+    kind: Literal['epoch-register', 'epoch-heartbeat', 'operator-prompt-opened', 'operator-prompt-consume-requested', 'operator-prompt-cancelled', 'command-applied'] = Field(...)
+    capabilities: list[str] | None = Field(default=None, alias="capabilities")
+    waiting: list[OperatorInteractionIdentity] | None = Field(default=None, alias="waiting")
+    identity: OperatorInteractionIdentity | None = Field(default=None, alias="identity")
+    response_id: UUID | None = Field(default=None, alias="responseId")
+    control_version: int | None = Field(default=None, alias="controlVersion")
+    command_id: UUID | None = Field(default=None, alias="commandId")
+
 class Heartbeat(ContractModel):
     ts: datetime = Field(...)
     status: Literal['idle', 'running', 'error'] = Field(...)
@@ -54,6 +125,9 @@ class RunObservation(ContractModel):
     subtest: str | None = Field(default=None, alias="subtest")
 
 class TestResult(ContractModel):
+    execution_id: UUID | None = Field(default=None, alias="executionId")
+    epoch_id: UUID | None = Field(default=None, alias="epochId")
+    completion_facts: ProductionCompletionFacts | None = Field(default=None, alias="completionFacts")
     delivery_id: UUID | None = Field(default=None, alias="deliveryId")
     capture_issues: list[str] | None = Field(default=None, alias="captureIssues")
     observations: list[RunObservation] | None = Field(default=None, alias="observations")
@@ -68,6 +142,9 @@ class TestResult(ContractModel):
     stages: list[TestResultStagesItem] | None = Field(default=None, alias="stages")
 
 class Stage(ContractModel):
+    execution_id: UUID | None = Field(default=None, alias="executionId")
+    stage_execution_id: UUID | None = Field(default=None, alias="stageExecutionId")
+    epoch_id: UUID | None = Field(default=None, alias="epochId")
     delivery_id: UUID | None = Field(default=None, alias="deliveryId")
     capture_issues: list[str] | None = Field(default=None, alias="captureIssues")
     observations: list[RunObservation] | None = Field(default=None, alias="observations")
@@ -82,5 +159,5 @@ class Stage(ContractModel):
 
 class Command(ContractModel):
     id: UUID = Field(...)
-    kind: Literal['run-plan', 'run-batch', 'abort-run', 'reboot', 'ack-report'] = Field(...)
+    kind: Literal['run-plan', 'run-batch', 'abort-run', 'reboot', 'ack-report', 'operator-event-ack', 'operator-prompt-response', 'operator-prompt-consume-result', 'operator-prompt-cancel'] = Field(...)
     payload: dict[str, Any] | None = Field(default=None, alias="payload")

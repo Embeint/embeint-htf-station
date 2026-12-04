@@ -5,8 +5,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import re
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from embeint_htf_station.operator import OperatorDecision
 
 StageOutputValue = str | int
 CAPTURE_KEY = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*")
@@ -38,6 +41,13 @@ class StageContext:
     def __init__(self, dut_id: str, run_id: str | None = None, secrets: Mapping[str, str] | None = None) -> None:
         self.dut_id = dut_id
         self.run_id = run_id
+        from embeint_htf_station.operator import UnavailableOperator
+        self.operator = UnavailableOperator()
+        self.stage_execution_id = str(uuid4())
+        self.production: dict[str, object] = {}
+        self.operator_decisions: dict[str, OperatorDecision] = {}
+        self.completion_facts: dict[str, object] | None = None
+        self._observation_history: list[StageObservation] = []
         self._secrets = MappingProxyType(dict(secrets or {}))
         self._outputs: dict[str, StageOutput] = {}
         self._reservations: dict[str, str] = {}
@@ -51,6 +61,7 @@ class StageContext:
         self._capture_issues: list[str] = []
 
     def begin_stage(self, index: int, name: str) -> None:
+        self.stage_execution_id = str(uuid4())
         self._stage_index = index
         self._stage_name = name
         self._stage_outputs = {}
@@ -102,9 +113,16 @@ class StageContext:
         conflicting = {item.key for item in self._captures
                        if len({other.value for other in self._captures if other.key == item.key}) > 1}
         issues.extend(f"Capture '{key}': conflicting values; observations are unverified" for key in sorted(conflicting))
-        return tuple(replace(item, verified=False if item.key in conflicting else (
+        observations = tuple(replace(item, verified=False if item.key in conflicting else (
             item.verified if item.verified is not None else outcome == "passed"
-        )) for item in self._captures), tuple(dict.fromkeys([*self._capture_issues, *issues]))
+        )) for item in self._captures)
+        self._observation_history.extend(observations)
+        return observations, tuple(dict.fromkeys([*self._capture_issues, *issues]))
+
+    @property
+    def observations(self) -> tuple[StageObservation, ...]:
+        known = {o.id for o in self._observation_history}
+        return tuple(self._observation_history) + tuple(o for o in self._captures if o.id not in known)
 
     @property
     def secrets(self) -> Mapping[str, str]:

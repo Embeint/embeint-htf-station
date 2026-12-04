@@ -117,6 +117,8 @@ class BasicStation:
         await asyncio.to_thread(self._certificate_renewer.check)
         await self._load_runtime_configuration()
         await self._load_station_secrets()
+        if self._settings.operator_runtime.operator and self._settings.operator_runtime.operator.transport == "web":
+            raise ConfigError("Web plans require a server-bound run; direct hardware execution is unavailable")
         plan = self._default_run_plan()
         async with connect(self._settings) as client:
             self._certificate_renewer.connected()
@@ -137,6 +139,10 @@ class BasicStation:
     async def _serve_session(self) -> None:
         await self._load_runtime_configuration()
         secrets_loaded = await self._load_station_secrets()
+        if self._settings.operator_runtime.operator and self._settings.operator_runtime.operator.transport == "web":
+            from embeint_htf_station.stations.operator_runtime import WebOperatorRuntime
+            await WebOperatorRuntime(self).run()
+            return
         async with connect(self._settings, inbox=self._command_inbox) as client:
             self._certificate_renewer.connected()
             await self._recover_interrupted_commands(client)
@@ -491,6 +497,10 @@ class BasicStation:
 
         try:
             lanes, plans = parse_runtime_plans_from_yaml_text(config.yaml, self._settings.programmers)
+            from pathlib import Path
+            from embeint_htf_station.config import _parse_yaml_text
+            from embeint_htf_station.operator_config import parse_operator_runtime
+            self._settings.operator_runtime = parse_operator_runtime(_parse_yaml_text(config.yaml, Path("<runtime-yaml>")))
             self._plans = {plan.lane: _RunPlan(plan.lane, plan.stages) for plan in plans}
             self._stages = list(next(iter(self._plans.values())).stages)
         except ConfigError as exc:
@@ -501,8 +511,10 @@ class BasicStation:
         log.info("basic_station.configuration_loaded", revision=config.revision, stages=len(self._stages))
         return config
 
-    def _fetch_runtime_configuration(self) -> RuntimeConfiguration:
+    def _fetch_runtime_configuration(self, run_id: str | None = None) -> RuntimeConfiguration:
         url = f"{self._settings.api_base_url.rstrip('/')}/api/v1/stations/{self._settings.station_id}/configuration"
+        if run_id is not None:
+            url += f"?runId={UUID(run_id)}"
         headers = {"Accept": "application/json"}
         if self._settings.station_key:
             headers["X-Station-Key"] = self._settings.station_key

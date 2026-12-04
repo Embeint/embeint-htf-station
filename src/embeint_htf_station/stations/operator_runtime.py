@@ -1,0 +1,219 @@
+"""A web run outlives an MQTT connection, but never a station process."""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import aiomqtt
+import structlog
+
+from embeint_htf_station.config import ConfigError, _parse_yaml_text, parse_runtime_plans_from_yaml_text
+from embeint_htf_station.messaging.client import connect
+from embeint_htf_station.messaging.renewal import CertificateRenewed, renewing_messages
+from embeint_htf_station.operator import OperatorService, OperatorUnavailable
+from embeint_htf_station.operator_config import parse_operator_runtime
+from embeint_htf_station.stations.scheduler import LaneScheduler, QueuedRun, RunPlan
+from embeint_htf_station.stations.stage_runner import StageRunner, TestResult
+
+log = structlog.get_logger(__name__)
+
+
+class ReconnectingPublisher:
+    def __init__(self) -> None:
+        self.client: Any = None
+        self.connected = asyncio.Event()
+        self.closed = False
+
+    def attach(self, client: Any) -> None:
+        self.client = client
+        self.connected.set()
+
+    def detach(self) -> None:
+        self.client = None
+        self.connected.clear()
+
+    def close(self) -> None:
+        self.closed = True
+        self.connected.set()
+
+    async def publish(self, topic: str, payload: str, qos: int = 0) -> None:
+        while True:
+            await self.connected.wait()
+            if self.closed:
+                raise OperatorUnavailable("Station execution stopped")
+            client = self.client
+            try:
+                await client.publish(topic, payload=payload, qos=qos)
+                return
+            except aiomqtt.MqttError:
+                if self.client is client:
+                    self.detach()
+
+
+class WebOperatorRuntime:
+    def __init__(self, station: Any) -> None:
+        self.station = station
+        self.publisher = ReconnectingPublisher()
+        self.operator = OperatorService(station._settings, self.publisher, station._report_outbox)
+        self.prepared: dict[str, dict[str, Any]] = {}
+        self.recovered = False
+        self.scheduler = LaneScheduler(self.publisher, station._plans, self._run,
+                                       station._publish_aborted_without_stages, self._completed)
+
+    async def run(self) -> None:
+        self.scheduler.start()
+        try:
+            while True:
+                try:
+                    await asyncio.to_thread(self.station._certificate_renewer.check)
+                    async with connect(self.station._settings, inbox=self.station._command_inbox) as client:
+                        await client.subscribe(f"{self.station._settings.topic_prefix}/cmd", qos=1)
+                        self.publisher.attach(client)
+                        self.station._certificate_renewer.connected()
+                        tasks = [asyncio.create_task(self._startup()),
+                                 asyncio.create_task(self._heartbeats()),
+                                 asyncio.create_task(self._reports())]
+                        try:
+                            async for message in renewing_messages(client, self.station._certificate_renewer,
+                                lambda: not self.scheduler.active_lanes and all(q.empty() for q in self.scheduler.queues.values()),
+                                inbox=self.station._command_inbox):
+                                command = self.station._parse_command(message.payload)
+                                if command is None:
+                                    continue
+                                if command.kind == "ack-report":
+                                    p = command.payload or {}
+                                    self.station._report_outbox.acknowledge(str(p.get("deliveryId", "")),
+                                        status=p.get("status", "accepted"), reason=p.get("reason"))
+                                    continue
+                                if await self.operator.handle(command):
+                                    continue
+                                if command.kind == "abort-run":
+                                    await self.scheduler.abort((command.payload or {}).get("runId"))
+                                    continue
+                                if command.kind not in {"run-plan", "run-batch"} or not self.operator.ready.is_set():
+                                    continue
+                                if not self.station._command_receipts.claim(command):
+                                    continue
+                                await self._enqueue(command)
+                        finally:
+                            self.publisher.detach()
+                            for task in tasks:
+                                task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                except CertificateRenewed:
+                    continue
+                except aiomqtt.MqttError:
+                    log.warning("operator_runtime.reconnecting")
+                    await asyncio.sleep(5)
+        finally:
+            self.publisher.close()
+            await self.scheduler.stop()
+
+    async def _startup(self) -> None:
+        if not self.recovered:
+            # A durable final report means the hardware operation finished before
+            # the crash. Commit it before fencing uncertain old executions. These
+            # are data deliveries only; no old waiter or hardware stage is restored.
+            terminals = [json.loads(payload) for topic, payload in self.station._report_outbox.pending()
+                         if topic.endswith("/result")]
+            await self.station._report_outbox.replay(self.publisher, force=True)
+            accepted_runs = set()
+            for terminal in terminals:
+                delivery = terminal["deliveryId"]
+                try:
+                    await self.station._report_outbox.wait_accepted(delivery)
+                    accepted_runs.add(terminal.get("runId"))
+                except RuntimeError:
+                    log.error("operator_runtime.terminal_report_requires_reconciliation", delivery_id=delivery)
+            for receipt in self.station._command_receipts.incomplete():
+                for run in receipt.runs:
+                    if run.run_id in accepted_runs:
+                        self.station._command_receipts.complete_run(receipt.command_id, run.run_id)
+        await self.operator.register()
+        if not self.recovered:
+            await self.station._recover_interrupted_commands(self.publisher)
+            self.recovered = True
+
+    async def _reports(self) -> None:
+        # Reconnection should not wait for the data outbox's longest backoff.
+        await self.station._report_outbox.replay(self.publisher, force=True)
+        await self.station._report_outbox.serve(self.publisher)
+
+    async def _heartbeats(self) -> None:
+        await self.operator.ready.wait()
+        while True:
+            await self.operator.emit("epoch-heartbeat", waiting=[w.identity for w in self.operator._waiters.values()])
+            status, run_id, lanes = self.scheduler.state()
+            await self.station._publish_heartbeat(self.publisher, status, run_id, lanes)
+            await asyncio.sleep(5)
+
+    async def _enqueue(self, command: Any) -> None:
+        payload = command.payload or {}
+        entries = payload.get("runs") if command.kind == "run-batch" else [payload]
+        if not isinstance(entries, list) or not entries or len(entries) > 64:
+            self.station._command_receipts.complete(command.id)
+            return
+        prepared = []
+        try:
+            for item in entries:
+                run_id = str(UUID(item["runId"]))
+                execution_id = str(UUID(item["executionId"]))
+                if str(UUID(item["epochId"])) != self.operator.epoch_id:
+                    raise ConfigError("Run belongs to another station process epoch")
+                config = await asyncio.to_thread(self.station._fetch_runtime_configuration, run_id)
+                if config.revision != payload.get("configRevision"):
+                    raise ConfigError("Pinned configuration revision mismatch")
+                _, plans = parse_runtime_plans_from_yaml_text(config.yaml, self.station._settings.programmers)
+                runtime = parse_operator_runtime(_parse_yaml_text(config.yaml, Path("<pinned-runtime>")))
+                if runtime.operator is None or runtime.operator.transport != "web":
+                    raise ConfigError("Transport changes require restarting the idle station; active web execution never falls back")
+                if set(runtime.required_capabilities) - set(self.station._settings.capabilities):
+                    raise ConfigError("Unsupported required station/plugin capability")
+                plan = next((p for p in plans if p.lane == item.get("lane", plans[0].lane if len(plans) == 1 else None)), None)
+                if plan is None or plan.lane not in self.scheduler.queues:
+                    raise ConfigError("Unknown lane; restart the idle station to load changed lanes")
+                if any(s.kind not in self.station._stage_factories for s in plan.stages):
+                    raise ConfigError("Installed plugin does not support a required stage kind")
+                supported = self.station._settings.web_stage_kinds
+                if supported is not None and any(s.kind not in supported for s in plan.stages):
+                    raise ConfigError("Installed plugin does not support a required stage with web transport")
+                dut_id = item.get("dutId")
+                if not isinstance(dut_id, str) or not dut_id.strip():
+                    raise ConfigError("Missing scanned DUT identity")
+                settings = self.station._settings.model_copy(update={"operator_runtime": runtime,
+                    "station_secrets": dict(self.station._settings.station_secrets)})
+                prepared.append((run_id, dut_id, plan, {"settings": settings, "revision": config.revision,
+                                                        "execution_id": execution_id, "command_id": command.id}))
+            if len({p[2].lane for p in prepared}) != len(prepared):
+                raise ConfigError("Duplicate batch lane")
+        except (ConfigError, KeyError, TypeError, ValueError, OSError):
+            for item in entries:
+                if isinstance(item, dict) and isinstance(item.get("runId"), str):
+                    now = datetime.now(UTC)
+                    result = TestResult(item["runId"], item.get("dutId", "unknown"), "error", payload.get("configRevision"),
+                        now, now, (), item.get("lane", "default"), item.get("executionId"), item.get("epochId"))
+                    await self.station._stage_runner.publish_result(self.publisher, result, result.lane)
+                    self.station._command_receipts.complete_run(command.id, item["runId"])
+            return
+        futures = {(p.lane, s.name): asyncio.get_running_loop().create_future() for _, _, p, _ in prepared for s in p.stages}
+        for _, _, plan, _ in prepared:
+            futures[(plan.lane, "__run__")] = asyncio.get_running_loop().create_future()
+        for run_id, dut_id, plan, metadata in prepared:
+            self.prepared[run_id] = metadata
+            await self.scheduler.enqueue(QueuedRun(run_id, dut_id, RunPlan(plan.lane, plan.stages), futures, command.id))
+
+    async def _run(self, client: Any, dut_id: str, run_id: str, **kwargs: Any) -> TestResult:
+        metadata = self.prepared[run_id]
+        runner = StageRunner(metadata["settings"], self.station._stage_factories, self.station._stage_locks,
+            lambda: metadata["revision"], self.station._publish_heartbeat, self.station._report_outbox)
+        return await runner.run(client, dut_id, run_id, **kwargs, operator_service=self.operator,
+            execution_id=metadata["execution_id"], epoch_id=self.operator.epoch_id, config_revision=metadata["revision"])
+
+    def _completed(self, queued: QueuedRun) -> None:
+        self.station._complete_queued_command(queued)
+        if queued.run_id:
+            self.prepared.pop(queued.run_id, None)

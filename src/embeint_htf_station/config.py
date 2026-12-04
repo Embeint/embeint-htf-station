@@ -8,6 +8,7 @@ from typing import Any, Literal, Self
 import yaml
 from pydantic import field_validator, AliasChoices, BaseModel, Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from embeint_htf_station.operator_config import OperatorPromptSettings, OperatorRuntimeSettings, ValidationPolicy, parse_operator_runtime
 
 
 class UicrWriteSettings(BaseModel):
@@ -39,6 +40,8 @@ class HttpRequestSettings(BaseModel):
 class StageSettings(BaseModel):
     model_config = {"hide_input_in_errors": True}
     http: HttpRequestSettings | None = None
+    prompt: OperatorPromptSettings | None = None
+    validation_policy: ValidationPolicy | None = None
     name: str
     kind: str = "print"
     message: str = "testing"
@@ -67,6 +70,15 @@ class StageSettings(BaseModel):
     locks: tuple[str, ...] = ()
     after: tuple[StageDependencySettings, ...] = ()
     capture: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_exact_policy(self) -> Self:
+        if self.validation_policy:
+            if self.number_of_tests is None or self.number_of_tests <= 0 or self.number_of_tests != len(self.tests) or len(set(self.tests)) != len(self.tests):
+                raise ValueError("exact validation requires a positive count matching unique required tests")
+            if set(self.validation_policy.manual_pass_substitution) - set(self.tests):
+                raise ValueError("manual substitution must refer to a required test")
+        return self
 
     @field_validator("name")
     @classmethod
@@ -159,6 +171,9 @@ class Settings(BaseSettings):
     ))
     lanes: tuple[LaneSettings, ...] = ()
     plans: tuple[LanePlanSettings, ...] = ()
+    operator_runtime: OperatorRuntimeSettings = Field(default_factory=OperatorRuntimeSettings)
+    capabilities: tuple[str, ...] = ("operator-prompts-v1",)
+    web_stage_kinds: tuple[str, ...] | None = None
 
     @property
     def topic_prefix(self) -> str:
@@ -192,6 +207,7 @@ def load_settings_from_yaml(path: Path) -> Settings:
 
     transport = _env_or_config("HTF_MQTT_TRANSPORT", mqtt, "transport", "tls")
     return Settings(
+        operator_runtime=parse_operator_runtime(data),
         mqtt_transport=transport,
         mqtt_ca_cert=_mqtt_path(path, mqtt, "ca_cert"),
         mqtt_client_cert=_mqtt_path(path, mqtt, "client_cert"),
@@ -454,6 +470,8 @@ def _parse_stage_settings_item_unchecked(
         raise ConfigError(f"{label} requires a non-empty name")
 
     return StageSettings(
+        prompt=raw_stage.get("prompt"),
+        validation_policy=raw_stage.get("validation_policy"),
         name=name.strip(),
         kind=str(raw_stage.get("kind", "print")),
         message=str(raw_stage.get("message", "testing")),
@@ -589,9 +607,28 @@ def _validate_stage_dependencies(
 
 
 def _parse_yaml_text(text: str, path: Path) -> dict[str, Any]:
+    # Inspect operator fields before the legacy whole-document environment pass.
+    # Otherwise a secret reference could disappear into its resolved value.
+    try:
+        raw = _load_runtime_yaml(text)
+        if isinstance(raw, dict):
+            raw_runtime = parse_operator_runtime(raw)
+            groups = [raw, *(raw.get("plans") or [])]
+            prompts = [s.get("prompt") for group in groups if isinstance(group, dict)
+                       for s in (group.get("stages") or []) if isinstance(s, dict) and "prompt" in s]
+            for prompt in prompts:
+                OperatorPromptSettings.model_validate(prompt)
+            if prompts and raw_runtime.operator is None:
+                raise ValueError("prompt plans require explicit operator transport")
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"{path}: could not parse YAML{location}") from None
+    except (ValueError, TypeError):
+        raise ConfigError(f"{path}: invalid operator configuration or forbidden interpolation") from None
     expanded_text = _expand_env(text, path)
     try:
-        parsed = yaml.safe_load(expanded_text)
+        parsed = _load_runtime_yaml(expanded_text)
     except yaml.YAMLError as exc:
         # PyYAML's error text includes the source line. Environment expansion
         # may have inserted a credential there, so report only its location.
@@ -603,6 +640,26 @@ def _parse_yaml_text(text: str, path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(parsed, dict):
         raise ConfigError(f"{path}: top-level YAML must be a mapping")
+    return parsed
+
+
+class _RuntimeYamlLoader(yaml.SafeLoader):
+    pass
+
+
+_RuntimeYamlLoader.yaml_implicit_resolvers = {
+    key: [(tag, pattern) for tag, pattern in resolvers if tag != "tag:yaml.org,2002:bool"]
+    for key, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+_RuntimeYamlLoader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"), list("tTfF"))
+
+
+def _load_runtime_yaml(text: str) -> Any:
+    parsed = yaml.safe_load(text)
+    # New prompt schemas use YAML 1.2 booleans: Yes/No are choice strings.
+    # Preserve the established loader behavior for legacy documents.
+    if isinstance(parsed, dict) and ("operator" in parsed or "runtime_schema" in parsed):
+        return yaml.load(text, Loader=_RuntimeYamlLoader)
     return parsed
 
 

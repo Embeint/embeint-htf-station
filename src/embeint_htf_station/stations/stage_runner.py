@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -11,13 +12,14 @@ from uuid import UUID, uuid4
 import structlog
 
 from embeint_htf_station.config import Settings, StageSettings
-from embeint_htf_station.contracts.mqtt import RunObservation, Stage, TestResult as MqttTestResult, TestResultStagesItem
+from embeint_htf_station.contracts.mqtt import ProductionCompletionFacts, RunObservation, Stage, TestResult as MqttTestResult, TestResultStagesItem
 from embeint_htf_station.messaging.batch_logger import BatchLogger
 from embeint_htf_station.messaging.report_outbox import ReportOutbox
 from embeint_htf_station.stages import StageContext, StageFactory, StageObservation, StageResult, create_stage
 from embeint_htf_station.stations.scheduler import LaneActivity
 
 log = structlog.get_logger(__name__)
+_execution: ContextVar[dict | None] = ContextVar("stage_execution", default=None)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -36,6 +38,9 @@ class TestResult:
     finished_at: datetime
     stages: tuple[StageResult, ...]
     lane: str = "default"
+    execution_id: str | None = None
+    epoch_id: str | None = None
+    completion_facts: dict | None = None
 
     def report(self) -> dict[str, object]:
         """Return a JSON-ready DUT test report without console logs."""
@@ -117,7 +122,14 @@ class StageRunner:
         publish_idle_on_finish: bool = True,
         batch_results: Mapping[tuple[str, str], asyncio.Future[str]] | None = None,
         activity: LaneActivity | None = None,
+        operator_service=None,
+        execution_id: str | None = None,
+        epoch_id: str | None = None,
+        config_revision: int | None = None,
     ) -> TestResult:
+        execution: dict = {"execution_id": execution_id, "epoch_id": epoch_id, "revision": config_revision,
+                           "stage_execution_id": None}
+        token = _execution.set(execution)
         started_at = datetime.now(UTC)
         logger = BatchLogger(client, f"{self._settings.topic_prefix}/log", run_id=run_id, lane=lane)
         run_stages = tuple(stages)
@@ -126,13 +138,20 @@ class StageRunner:
             or (stage.kind == "infuse_provisioning" and stage.provisioning_source == "id_pool")
             for stage in run_stages
         )
-        check_dependencies = batch_results is not None or reservation_workflow
+        stop_on_failure = self._settings.operator_runtime.failure_policy == "stop"
+        check_dependencies = batch_results is not None or reservation_workflow or stop_on_failure
         completed_stages: list[StageResult] = []
         current_index = 0
         run_context = StageContext(dut_id=dut_id, run_id=run_id, secrets=self._settings.station_secrets)
         active_started_at: datetime | None = None
         await logger.start()
         try:
+            from embeint_htf_station.operator import OperatorAborted, OperatorConfigurationError
+            if self._settings.operator_runtime.operator and self._settings.operator_runtime.operator.transport == "web":
+                if operator_service is None or not execution_id or epoch_id != operator_service.epoch_id:
+                    raise OperatorConfigurationError("Web interactions require a live server-bound execution")
+                if set(self._settings.operator_runtime.required_capabilities) - set(self._settings.capabilities):
+                    raise OperatorConfigurationError("Required station/plugin capabilities are unavailable")
             # Check all declared dependencies before any stage can touch hardware
             # or an external service. This run keeps its immutable secret snapshot.
             for stage_settings in run_stages:
@@ -168,8 +187,15 @@ class StageRunner:
                     activity.status = "running"
                     activity.current_stage = stage_settings.name
                     activity.waiting_reason = None
-                await self.publish_stage_update(client, lane, run_id, index, stage_settings.name, "running")
                 run_context.begin_stage(index, stage_settings.name)
+                execution["stage_execution_id"] = run_context.stage_execution_id
+                if operator_service is not None:
+                    run_context.operator = operator_service.for_stage({
+                        "orgId": str(UUID(self._settings.org_id)), "stationId": str(UUID(self._settings.station_id)),
+                        "runId": run_id, "lane": lane, "configRevision": self._revision(), "executionId": execution_id,
+                        "stageExecutionId": run_context.stage_execution_id, "stageIndex": index,
+                    }, stage_settings.prompt, activity)
+                await self.publish_stage_update(client, lane, run_id, index, stage_settings.name, "running")
                 active_started_at = datetime.now(UTC)
                 stage_result = await self._execute_stage(
                     client,
@@ -186,6 +212,7 @@ class StageRunner:
                 for issue in issues:
                     await logger.log("warning", issue)
                 completed_stages.append(stage_result)
+                execution["completion_facts"] = run_context.completion_facts
                 active_started_at = None
                 run_context.prerequisites_passed &= stage_result.outcome == "passed"
                 complete_stage_future(batch_results, lane, stage_result.name, stage_result.outcome)
@@ -193,9 +220,9 @@ class StageRunner:
                     client, lane, run_id, index, stage_result.name, stage_result.outcome,
                     dut_id=dut_id, observations=stage_result.observations, capture_issues=stage_result.capture_issues,
                 )
-                if stage_result.outcome != "passed" and any(s.kind == "commit_variables" for s in run_stages):
+                if stage_result.outcome != "passed" and (stop_on_failure or any(s.kind == "commit_variables" for s in run_stages)):
                     await self._abort_remaining(client, lane, run_id, run_stages, index + 1, batch_results)
-                    result = self._result(run_id, dut_id, "failed", started_at, completed_stages, lane=lane)
+                    result = self._result(run_id, dut_id, stage_result.outcome if stop_on_failure else "failed", started_at, completed_stages, lane=lane)
                     await self.publish_result(client, result, lane)
                     return result
 
@@ -205,7 +232,7 @@ class StageRunner:
             await self.publish_result(client, result, lane)
             log.info("stage_runner.finished", dut_id=dut_id, outcome=outcome)
             return result
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, OperatorAborted):
             if active_started_at is not None:
                 settings = run_stages[current_index]
                 observations, issues = run_context.finish_captures("aborted", settings.capture)
@@ -252,6 +279,11 @@ class StageRunner:
             await logger.stop()
             if publish_idle_on_finish:
                 await self._publish_heartbeat(client, "idle", None, None)
+            _execution.reset(token)
+
+    def _revision(self) -> int | None:
+        execution = _execution.get()
+        return execution["revision"] if execution and execution["revision"] is not None else self._get_config_revision()
 
     async def _wait_for_dependencies(
         self,
@@ -336,6 +368,8 @@ class StageRunner:
             if activity is not None:
                 activity.status = "running"
                 activity.waiting_reason = None
+            if acquired_locks and (_execution.get() or {}).get("execution_id"):
+                await self.publish_stage_update(client, lane, run_id, index, stage_settings.name, "running")
             return await create_stage(stage_settings, self._stage_factories).run(stage_logger, run_context)
         finally:
             for lock in reversed(acquired_locks):
@@ -405,18 +439,21 @@ class StageRunner:
             run_id,
             dut_id,
             outcome,
-            self._get_config_revision(),
+            self._revision(),
             started_at,
             finished_at or datetime.now(UTC),
             tuple(stages),
             lane,
+            (_execution.get() or {}).get("execution_id"),
+            (_execution.get() or {}).get("epoch_id"),
+            (_execution.get() or {}).get("completion_facts") if outcome == "passed" else None,
         )
 
     async def publish_aborted(self, client: Publisher, run_id: str | None, dut_id: str, lane: str) -> None:
         now = datetime.now(UTC)
         await self.publish_result(
             client,
-            TestResult(run_id, dut_id, "aborted", self._get_config_revision(), now, now, ()),
+            TestResult(run_id, dut_id, "aborted", self._revision(), now, now, ()),
             lane,
         )
 
@@ -437,7 +474,7 @@ class StageRunner:
             await logger.stop()
         await self.publish_result(
             client,
-            TestResult(run_id, dut_id, "error", self._get_config_revision(), now, now, ()),
+            TestResult(run_id, dut_id, "error", self._revision(), now, now, ()),
             lane,
         )
 
@@ -454,11 +491,15 @@ class StageRunner:
         observations: Sequence[StageObservation] = (),
         capture_issues: Sequence[str] = (),
     ) -> None:
-        delivery_id = uuid4() if run_id and (observations or capture_issues) else None
+        execution = _execution.get() or {}
+        delivery_id = uuid4() if run_id and (observations or capture_issues or execution.get("execution_id")) else None
         payload = Stage(
             deliveryId=delivery_id,
             dutId=dut_id,
-            configRevision=self._get_config_revision(),
+            configRevision=self._revision(),
+            executionId=execution.get("execution_id"),
+            epochId=execution.get("epoch_id"),
+            stageExecutionId=execution.get("stage_execution_id"),
             observations=[_wire_observation(item) for item in observations] if run_id else [],
             captureIssues=list(capture_issues),
             ts=datetime.now(UTC),
@@ -469,11 +510,13 @@ class StageRunner:
             status=status,
         ).model_dump_json(by_alias=True)
         await self._publish_report(client, "stage", payload, delivery_id)
+        if status == "running" and delivery_id and execution.get("execution_id") and self._outbox:
+            await self._outbox.wait_accepted(str(delivery_id))
 
     async def publish_result(self, client: Publisher, result: TestResult, lane: str) -> None:
         observations = [item for stage in result.stages for item in stage.observations]
         issues = [f"{stage.name}: {issue}" for stage in result.stages for issue in stage.capture_issues]
-        delivery_id = uuid4() if result.run_id and (observations or issues) else None
+        delivery_id = uuid4() if result.run_id and (observations or issues or result.execution_id) else None
         payload = _report_model(replace(result, lane=lane)).model_copy(
             update={"delivery_id": delivery_id, "observations": [_wire_observation(item) for item in observations] if result.run_id else []},
         ).model_dump_json(by_alias=True)
@@ -488,6 +531,8 @@ class StageRunner:
                 stored = True
             except (OSError, RuntimeError):
                 log.error("stage_runner.report_storage_failed", delivery_id=delivery_id, exc_info=True)
+                if (_execution.get() or {}).get("execution_id"):
+                    raise RuntimeError("Durable execution report storage is unavailable") from None
         try:
             await client.publish(topic, payload=payload, qos=1)
         except Exception:
@@ -502,6 +547,8 @@ class StageRunner:
 def _report_model(result: TestResult) -> MqttTestResult:
     return MqttTestResult(
         ts=result.finished_at, runId=result.run_id, lane=result.lane, dutId=result.dut_id,
+        executionId=result.execution_id, epochId=result.epoch_id,
+        completionFacts=ProductionCompletionFacts.model_validate(result.completion_facts) if result.completion_facts else None,
         outcome=result.outcome, configRevision=result.config_revision,
         startedAt=result.started_at, finishedAt=result.finished_at,
         observations=[_wire_observation(item) for item in result.observations],

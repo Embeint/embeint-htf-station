@@ -37,7 +37,7 @@ def main() -> None:
         text = PythonGenerator(graph).generate()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(text, encoding="utf-8")
+    args.output.write_text(text, encoding="utf-8", newline="\n")
 
 
 class SchemaGraph:

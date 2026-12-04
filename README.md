@@ -6,6 +6,9 @@ The server and web UI are separate private deployments. This repository contains
 
 ## Install
 
+For YAML-controlled web operator interactions, deployment order and restart
+semantics, see the [operator protocol](protocol/operator-interactions.md).
+
 ```sh
 uv add embeint-htf-station
 ```
