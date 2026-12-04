@@ -212,6 +212,9 @@ class JLinkRttClientTransport:
             # our JLinkExe session before allowing the client to connect.
             self._client = await asyncio.create_subprocess_exec(
                 *self.rtt_client_command(),
+                # A headless /dev/null input is EOF. JLinkRTTClientExe can
+                # echo/send it as 0xFF repeatedly; retain an open input pipe.
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
