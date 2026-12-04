@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +15,40 @@ from embeint_htf_station.stages.infuse_validation import (
     InfuseValidationStage,
     JLinkRttClientTransport,
 )
+
+
+async def test_headless_transport_keeps_rtt_client_stdin_open():
+    # Run the actual transport under /dev/null stdin, like a systemd service.
+    # Stand-in tools avoid any dependency on SEGGER binaries or hardware.
+    server = "import sys; print('J-Link>', flush=True); sys.stdin.readline()"
+    client = ("import os,select,sys; "
+              "ready=bool(select.select([sys.stdin],[],[],0.1)[0]); "
+              "os.write(1,b'\\xff\\n' if ready else b'000001:BT:PASS:PASSED\\n')")
+    driver = textwrap.dedent(f"""
+        import asyncio,sys
+        from embeint_htf_station.config import StageSettings
+        from embeint_htf_station.stages.infuse_validation import JLinkRttClientTransport
+        async def main():
+            t=JLinkRttClientTransport(StageSettings(name='Validation',reset_before_capture=False),{{}})
+            t.jlink_command=lambda:(sys.executable,'-c',{server!r})
+            t.rtt_client_command=lambda:(sys.executable,'-c',{client!r})
+            async with t:
+                line=await asyncio.wait_for(t._client.stdout.readline(),2)
+                print(line.hex())
+        asyncio.run(main())
+    """)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", driver, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(child.communicate(), 10)
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+    assert child.returncode == 0, stderr.decode(errors="replace")
+    assert stdout.decode().strip() == b"000001:BT:PASS:PASSED\n".hex()
 
 
 def stream(data=b""):

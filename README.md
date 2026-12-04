@@ -481,7 +481,9 @@ outcome. Contradictory modem values remain unverified.
 The built-in J-Link validation transport finishes any nrfutil reset and waits
 for JLinkExe's prompt before starting JLinkRTTClientExe. This prevents the
 client from attaching to nrfutil's temporary RTT server during reset; configured
-RTT ports remain unchanged. RTT and custom validation-command output is read
+RTT ports remain unchanged. The RTT client's stdin is held open, so a headless
+service's `/dev/null` input cannot be interpreted as repeated `0xFF` keyboard
+input. RTT and custom validation-command output is read
 in bounded chunks. A line over 64 KiB is discarded through its next newline,
 with a diagnostic message, rather than raising an asyncio readline-limit error.
 Discarded output cannot satisfy a validation test: all required PASS records
