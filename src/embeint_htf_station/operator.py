@@ -87,7 +87,8 @@ class OperatorService:
         payload = json.dumps(event, separators=(",", ":"))
         topic = f"{self.settings.topic_prefix}/interaction"
         # A failed durable write must fail closed before anything can be authorized.
-        self.outbox.store(delivery_id, topic, payload)
+        if kind != "epoch-heartbeat":
+            self.outbox.store(delivery_id, topic, payload)
         try:
             async with asyncio.timeout(5):
                 await self.publisher.publish(topic, payload=payload, qos=1)
@@ -195,13 +196,12 @@ class StageOperator:
         try:
             waiter.open_delivery_id = str(uuid4())
             await self.service.emit("operator-prompt-opened", _delivery_id=waiter.open_delivery_id, identity=identity)
-            async with asyncio.timeout(self.definition.response_timeout_seconds):
-                decision = await waiter.future
+            # The server owns expiry and serializes it with consumption. A
+            # second local deadline could abandon an already consumed grant.
+            decision = await waiter.future
             if decision.outcome == "aborted":
                 raise OperatorAborted("Operator aborted the run")
             return decision
-        except TimeoutError:
-            raise OperatorExpired("Operator wait expired") from None
         finally:
             self.service._waiters.pop(prompt_id, None)
             if self.activity:

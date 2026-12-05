@@ -14,7 +14,7 @@ command receipts on local durable storage. A broker PUBACK is insufficient.
 | Event / command | Application receipt and effect |
 | --- | --- |
 | `epoch-register` | `operator-event-ack` establishes a fresh process epoch and fences unfinished old executions. |
-| `epoch-heartbeat` | `operator-event-ack`; lists the exact registered waiting identities. Server responses require recent epoch and waiter liveness. |
+| `epoch-heartbeat` | Replaceable liveness snapshot with no durable receipt or reply; lists exact registered waiting identities. The first heartbeat after registration enables run submission. |
 | `operator-prompt-opened` | `operator-event-ack`; retries preserve delivery ID and prompt ID. Server renders only the pinned YAML definition. |
 | `operator-prompt-response` | `command-applied` stops command retry; the station also sends `operator-prompt-consume-requested`. Recording or delivering a choice alone grants nothing. |
 | `operator-prompt-consume-requested` | `operator-prompt-consume-result`; grant serializes with cancellation/expiry. A transient liveness rejection has `retryable: true` and keeps the same request queued. |
@@ -38,6 +38,8 @@ accepting a decision for the current wait, not successful programming. Cancellat
 after consumption requests stopping remaining work and cannot undo in-flight work.
 Browser refresh/disconnect provides no answer. Null wait timeout is indefinite;
 bounded waits accept 1–86400 seconds, independently of probe timeout.
+The server owns the expiry deadline and serializes it with consumption; the SDK
+does not abandon an already consumed decision through a second local deadline.
 
 Temporary MQTT disconnects preserve in-process scheduler/waiters. Stage entry
 waits for database acknowledgement before hardware runs. A process restart never
@@ -46,6 +48,10 @@ fencing so completed hardware stays complete; incomplete commands become interru
 and require reconciliation and a new explicit run. Uploaded configuration is fetched
 by run ID and pinned for that execution. Changing transport or lane topology requires
 restarting the idle station.
+Queued abort reports use the queued run's pinned revision, execution and epoch
+and are stored durably. Configuration fetches run outside the receive loop, so
+responses and cancellations remain responsive while another command is prepared.
+Each StageContext carries its pinned `operator_transport` for plugin selection.
 
 Prompt objects reject unknown fields, expressions and `${...}` references before
 environment expansion. V1 supports static plain text plus the server's contextual

@@ -143,3 +143,35 @@ async def test_transient_liveness_rejection_preserves_the_exact_consume_delivery
     assert any(json.loads(p)["deliveryId"] == consume["deliveryId"] for _, p in service.outbox.pending())
     await service.handle(SimpleNamespace(id=consume["deliveryId"], kind="operator-prompt-consume-result", payload={**response, "granted": True}))
     assert (await wait).choice_id == "yes"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_is_replaceable_and_does_not_accumulate_durable_records(tmp_path):
+    service, publisher, _, _ = fixture(tmp_path)
+    for _ in range(10):
+        await service.emit("epoch-heartbeat", waiting=[])
+    assert len(publisher.events) == 10
+    assert not service.outbox.pending()
+
+
+@pytest.mark.asyncio
+async def test_server_consumption_grant_is_not_abandoned_by_a_second_local_deadline(tmp_path):
+    service, publisher, identity, definition = fixture(tmp_path)
+    definition = definition.model_copy(update={"response_timeout_seconds": 1})
+    wait = asyncio.create_task(service.for_stage(identity, definition).request(prompt_key="led"))
+    event = await opened(publisher)
+    response = {"identity": event["identity"], "responseId": str(uuid4()), "choiceId": "yes", "controlVersion": 0}
+    await service.handle(SimpleNamespace(id=uuid4(), kind="operator-prompt-response", payload=response))
+    await asyncio.sleep(1.05)  # Server already consumed; only its grant delivery is delayed.
+    assert not wait.done()
+    await service.handle(SimpleNamespace(id=uuid4(), kind="operator-prompt-consume-result", payload={**response, "granted": True}))
+    assert (await wait).choice_id == "yes"
+
+
+def test_completion_view_requires_web_transport():
+    from pydantic import ValidationError
+    from embeint_htf_station.operator_config import OperatorRuntimeSettings
+
+    with pytest.raises(ValidationError, match="completion requires explicit web transport"):
+        OperatorRuntimeSettings.model_validate({"completion": {"title": "Done", "fields": [
+            {"label": "DUT", "source": "run.dut_id"}, {"label": "ID", "source": "confirmed.infuse_id"}]}})

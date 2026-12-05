@@ -180,3 +180,89 @@ async def test_restart_delivers_durable_terminal_report_before_fencing_uncertain
     assert not web.operator._waiters
     assert len(server.results) == 1
     assert not web.station._command_receipts.incomplete()
+
+
+@pytest.mark.asyncio
+async def test_queued_abort_uses_pinned_revision_and_durable_execution_identity(tmp_path):
+    web, server, calls = runtime(tmp_path)
+    web.station._runtime_config_revision = 1
+    cmd = command(web, revision=12)
+    assert web.station._command_receipts.claim(cmd)
+    await web._enqueue(cmd)  # Do not start workers: the run is still queued.
+    assert await web.scheduler.abort(cmd.payload["runId"])
+    result = server.results[-1]
+    assert result["outcome"] == "aborted"
+    assert result["configRevision"] == 12
+    assert result["executionId"] == cmd.payload["executionId"]
+    assert result["epochId"] == web.operator.epoch_id
+    assert result["deliveryId"]
+    assert not calls
+    assert not web.station._command_receipts.incomplete()
+
+
+@pytest.mark.asyncio
+async def test_http_parse_error_in_one_command_preserves_another_lanes_wait(tmp_path):
+    from http.client import IncompleteRead
+
+    web, server, calls = runtime(tmp_path)
+    web.scheduler.start()
+    worker = asyncio.create_task(web._prepare_commands())
+    try:
+        await web.operator.register()
+        first = command(web)
+        assert web.station._command_receipts.claim(first)
+        await web._enqueue(first)
+        async with asyncio.timeout(3):
+            question = await server.questions.get()
+
+        def broken_fetch(_run_id):
+            raise IncompleteRead(b"partial")
+
+        web.station._fetch_runtime_configuration = broken_fetch
+        second = command(web)
+        assert web.station._command_receipts.claim(second)
+        web._commands.put_nowait(second)
+        async with asyncio.timeout(3):
+            await web._commands.join()
+        assert server.results[-1]["outcome"] == "error"
+        assert len(web.operator._waiters) == 1
+        await server.answer(question, "yes")
+        async with asyncio.timeout(3):
+            while len(server.results) < 2:
+                await asyncio.sleep(0)
+        assert len(calls) == 1
+        assert server.results[-1]["outcome"] == "passed"
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        web.publisher.close()
+        await web.scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_command_preparation_waits_for_registration_and_survives_storage_failure(tmp_path):
+    web, server, calls = runtime(tmp_path)
+    processed = []
+
+    async def prepare(cmd):
+        processed.append(cmd.id)
+        if len(processed) == 1:
+            raise RuntimeError("durable storage unavailable")
+
+    web._enqueue = prepare
+    worker = asyncio.create_task(web._prepare_commands())
+    try:
+        first, second = command(web), command(web)
+        web._commands.put_nowait(first)
+        web._commands.put_nowait(second)
+        await asyncio.sleep(0)
+        assert not processed
+        await web.operator.register()
+        async with asyncio.timeout(3):
+            await web._commands.join()
+        assert processed == [first.id, second.id]
+        assert not worker.done()
+        assert not calls
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)

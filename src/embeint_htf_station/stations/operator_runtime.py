@@ -61,11 +61,14 @@ class WebOperatorRuntime:
         self.operator = OperatorService(station._settings, self.publisher, station._report_outbox)
         self.prepared: dict[str, dict[str, Any]] = {}
         self.recovered = False
+        self._commands: asyncio.Queue[Any] = asyncio.Queue(maxsize=10000)
+        self._aborted: set[str] = set()
         self.scheduler = LaneScheduler(self.publisher, station._plans, self._run,
-                                       station._publish_aborted_without_stages, self._completed)
+                                       self._publish_aborted, self._completed)
 
     async def run(self) -> None:
         self.scheduler.start()
+        command_worker = asyncio.create_task(self._prepare_commands())
         try:
             while True:
                 try:
@@ -92,13 +95,22 @@ class WebOperatorRuntime:
                                 if await self.operator.handle(command):
                                     continue
                                 if command.kind == "abort-run":
-                                    await self.scheduler.abort((command.payload or {}).get("runId"))
+                                    run_id = (command.payload or {}).get("runId")
+                                    if isinstance(run_id, str):
+                                        self._aborted.add(run_id)
+                                    try:
+                                        await self.scheduler.abort(run_id)
+                                    except Exception:
+                                        log.error("operator_runtime.abort_requires_reconciliation", run_id=run_id, exc_info=True)
                                     continue
-                                if command.kind not in {"run-plan", "run-batch"} or not self.operator.ready.is_set():
+                                if command.kind not in {"run-plan", "run-batch"}:
                                     continue
                                 if not self.station._command_receipts.claim(command):
                                     continue
-                                await self._enqueue(command)
+                                try:
+                                    self._commands.put_nowait(command)
+                                except asyncio.QueueFull:
+                                    log.error("operator_runtime.command_queue_full_requires_reconciliation", command_id=str(command.id))
                         finally:
                             self.publisher.detach()
                             for task in tasks:
@@ -110,8 +122,32 @@ class WebOperatorRuntime:
                     log.warning("operator_runtime.reconnecting")
                     await asyncio.sleep(5)
         finally:
+            command_worker.cancel()
+            await asyncio.gather(command_worker, return_exceptions=True)
             self.publisher.close()
             await self.scheduler.stop()
+
+    async def _prepare_commands(self) -> None:
+        # Configuration HTTP I/O and report storage must not block the receive
+        # loop or cancel unrelated lanes when a single command fails.
+        while True:
+            command = await self._commands.get()
+            try:
+                await self.operator.ready.wait()
+                await self._enqueue(command)
+            except Exception:
+                log.error("operator_runtime.command_requires_reconciliation", command_id=str(command.id), exc_info=True)
+            finally:
+                self._commands.task_done()
+
+    async def _publish_aborted(self, client: Any, run_id: str | None, dut_id: str, lane: str) -> None:
+        metadata = self.prepared.get(run_id or "")
+        if metadata is None:
+            raise ConfigError("Aborted web run has no pinned execution metadata")
+        now = datetime.now(UTC)
+        result = TestResult(run_id, dut_id, "aborted", metadata["revision"], now, now, (), lane,
+                            metadata["execution_id"], self.operator.epoch_id)
+        await self.station._stage_runner.publish_result(client, result, lane)
 
     async def _startup(self) -> None:
         if not self.recovered:
@@ -190,7 +226,7 @@ class WebOperatorRuntime:
                                                         "execution_id": execution_id, "command_id": command.id}))
             if len({p[2].lane for p in prepared}) != len(prepared):
                 raise ConfigError("Duplicate batch lane")
-        except (ConfigError, KeyError, TypeError, ValueError, OSError):
+        except Exception:
             for item in entries:
                 if isinstance(item, dict) and isinstance(item.get("runId"), str):
                     now = datetime.now(UTC)
@@ -204,6 +240,13 @@ class WebOperatorRuntime:
             futures[(plan.lane, "__run__")] = asyncio.get_running_loop().create_future()
         for run_id, dut_id, plan, metadata in prepared:
             self.prepared[run_id] = metadata
+            if run_id in self._aborted:
+                await self._publish_aborted(self.publisher, run_id, dut_id, plan.lane)
+                for (future_lane, _), future in futures.items():
+                    if future_lane == plan.lane and not future.done():
+                        future.set_result("aborted")
+                self._completed(QueuedRun(run_id, dut_id, RunPlan(plan.lane, plan.stages), futures, command.id))
+                continue
             await self.scheduler.enqueue(QueuedRun(run_id, dut_id, RunPlan(plan.lane, plan.stages), futures, command.id))
 
     async def _run(self, client: Any, dut_id: str, run_id: str, **kwargs: Any) -> TestResult:
@@ -217,3 +260,4 @@ class WebOperatorRuntime:
         self.station._complete_queued_command(queued)
         if queued.run_id:
             self.prepared.pop(queued.run_id, None)
+            self._aborted.discard(queued.run_id)

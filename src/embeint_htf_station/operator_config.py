@@ -74,6 +74,8 @@ class OperatorRuntimeSettings(BaseModel):
 
     @model_validator(mode="after")
     def required_web_fields(self) -> Self:
+        if self.completion and (self.operator is None or self.operator.transport != "web"):
+            raise ValueError("completion requires explicit web transport")
         if len(set(self.required_capabilities)) != len(self.required_capabilities):
             raise ValueError("duplicate required capabilities")
         if self.operator and self.operator.transport == "web" and (

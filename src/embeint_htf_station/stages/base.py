@@ -43,6 +43,7 @@ class StageContext:
         self.run_id = run_id
         from embeint_htf_station.operator import UnavailableOperator
         self.operator = UnavailableOperator()
+        self.operator_transport = "desktop"
         self.stage_execution_id = str(uuid4())
         self.production: dict[str, object] = {}
         self.operator_decisions: dict[str, OperatorDecision] = {}

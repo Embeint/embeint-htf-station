@@ -143,6 +143,8 @@ class StageRunner:
         completed_stages: list[StageResult] = []
         current_index = 0
         run_context = StageContext(dut_id=dut_id, run_id=run_id, secrets=self._settings.station_secrets)
+        operator_settings = self._settings.operator_runtime.operator
+        run_context.operator_transport = operator_settings.transport if operator_settings else "desktop"
         active_started_at: datetime | None = None
         await logger.start()
         try:
