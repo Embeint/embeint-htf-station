@@ -24,13 +24,14 @@ jobs:
               per_page: 100,
             });
             const header = /^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9][a-z0-9._/-]*\))?: [^\s].+$/;
-            const signoff = /^Signed-off-by: .+ <[^<>\s]+@[^<>\s]+>$/;
+            const areaHeader = /^[a-z0-9][a-z0-9._/-]*\((build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)\): [^\s].+$/;
+            const signoff = /^Signed-off-by: .+<[^<>\s]+@[^<>\s]+>$/;
             const failures = [];
 
             for (const commit of commits) {
               const lines = commit.commit.message.trimEnd().split(/\r?\n/);
               const hasBody = lines.slice(2, -1).some(line => line.trim().length > 0);
-              const valid = header.test(lines[0] || "")
+              const valid = (header.test(lines[0] || "") || areaHeader.test(lines[0] || ""))
                 && lines[1] === ""
                 && hasBody
                 && signoff.test(lines.at(-1) || "");
@@ -40,8 +41,8 @@ jobs:
 
             if (failures.length > 0) {
               core.setFailed([
-                "Each commit must have a Conventional Commit subject, a blank line, a non-empty body, and a final Signed-off-by trailer.",
-                "Expected: <type>(<optional-scope>): <short description>\\n\\n<longer description>\\n\\nSigned-off-by: <author> <email>",
+                "Each commit must have an area(type) or legacy Conventional Commit subject, a blank line, a non-empty body, and a final Signed-off-by trailer.",
+                "Expected: area(type): description, body, and Signed-off-by: <author><email> separated by blank lines.",
                 ...failures,
               ].join("\\n"));
             }
