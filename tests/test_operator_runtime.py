@@ -100,6 +100,51 @@ def command(web, revision=12):
 
 
 @pytest.mark.asyncio
+async def test_lost_start_receipt_retry_reacknowledges_without_another_execution(tmp_path):
+    web, server, calls = runtime(tmp_path)
+    web.scheduler.start()
+    try:
+        await web.operator.register()
+        cmd = command(web)
+        await web._accept_command(cmd)
+        await web._accept_command(cmd)
+        async with asyncio.timeout(3):
+            question = await server.questions.get()
+            assert server.questions.empty()
+            await server.answer(question, "yes")
+            while not server.results:
+                await asyncio.sleep(0)
+        await web._accept_command(cmd)
+        assert calls == ["SCANNED-DUT"]
+        assert len(server.results) == 1
+        assert server.events.count("run-command-received") == 3
+        async with asyncio.timeout(3):
+            while web.station._command_receipts.incomplete():
+                await asyncio.sleep(0)
+    finally:
+        web.publisher.close()
+        await web.scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_delayed_previous_epoch_start_never_claims_or_executes_after_restart(tmp_path):
+    previous, _, _ = runtime(tmp_path)
+    cmd = command(previous)
+    restarted, server, calls = runtime(tmp_path)
+    with pytest.raises(Exception, match="another process epoch"):
+        await restarted._accept_command(cmd)
+    assert not restarted.station._command_receipts.receipt_ids()
+    assert not calls and not server.events
+
+
+def test_omitted_single_run_lane_uses_the_configured_lane_name(tmp_path):
+    web, _, _ = runtime(tmp_path)
+    web.scheduler.queues = {"testbench": asyncio.Queue()}
+    assert web._command_lane({}) == "testbench"
+    assert web._command_lane({"lane": "other"}) == "other"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("choice, expected_calls, outcome", [("yes", 1, "passed"), ("no", 0, "failed")])
 async def test_consumed_decision_controls_one_execution_and_survives_temporary_broker_loss(tmp_path, choice, expected_calls, outcome):
     web, server, calls = runtime(tmp_path)
@@ -220,7 +265,6 @@ async def test_http_parse_error_in_one_command_preserves_another_lanes_wait(tmp_
 
         web.station._fetch_runtime_configuration = broken_fetch
         second = command(web)
-        assert web.station._command_receipts.claim(second)
         web._commands.put_nowait(second)
         async with asyncio.timeout(3):
             await web._commands.join()

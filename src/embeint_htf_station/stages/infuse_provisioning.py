@@ -55,6 +55,10 @@ class InfuseProvisioningStage:
         await logger.log("info", "stage started")
 
         try:
+            if self._settings.provisioning_source == "managed_infuse":
+                from embeint_htf_station.stages.managed_infuse import provision_managed
+                await provision_managed(self, logger, context)
+                return StageResult(self._settings.name, "passed", started_at, datetime.now(UTC))
             programmer = _resolve_programmer(self._settings, self._programmers)
             dut_id = context.dut_id
             requested_keys = _requested_provisioning_keys(self._settings)

@@ -114,6 +114,9 @@ class FirmwareFlashStage:
                 path_in_archive,
             )
             await logger.log("info", f"using firmware file {firmware_path}")
+            if self._settings.kind in {"nordic_checked_firmware_flash", "nordic_production_flash"} and programmer and (programmer.target_device or "").lower().startswith("nrf91"):
+                from embeint_htf_station.stages.nordic_boot_image import require_nrf91_boot_image
+                require_nrf91_boot_image(firmware_path)
             await self._command_runner(
                 _nrfutil_device_command(("program", "--firmware", str(firmware_path)), programmer),
                 logger,

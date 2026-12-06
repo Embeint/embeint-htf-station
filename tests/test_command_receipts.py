@@ -1,10 +1,11 @@
 import json
 from uuid import uuid4
+import pytest
 
 from embeint_htf_station.config import Settings
 from embeint_htf_station.contracts.mqtt import Command
 from embeint_htf_station.stations.basic import BasicStation
-from embeint_htf_station.stations.command_receipts import CommandReceiptStore
+from embeint_htf_station.stations.command_receipts import CommandConflict, CommandReceiptStore
 
 
 class Publisher:
@@ -37,6 +38,18 @@ def test_command_claim_survives_station_sessions(tmp_path) -> None:
 
     assert CommandReceiptStore(station_settings).claim(command)
     assert not CommandReceiptStore(station_settings).claim(command)
+
+
+def test_batch_receipt_ignores_run_array_order_but_rejects_changed_binding(tmp_path):
+    store = CommandReceiptStore(settings(tmp_path))
+    runs = [{"runId": str(uuid4()), "executionId": str(uuid4()), "lane": lane, "dutId": "DUT"} for lane in ("left", "right")]
+    command = Command(id=uuid4(), kind="run-batch", payload={"configRevision": 12, "runs": runs})
+    assert store.claim(command)
+    retry = command.model_copy(update={"payload": {"runs": list(reversed(runs)), "configRevision": 12}})
+    assert not store.claim(retry)
+    retry.payload["runs"][0] = {**runs[1], "executionId": str(uuid4())}
+    with pytest.raises(CommandConflict):
+        store.claim(retry)
 
 
 def test_command_receipt_tracks_unfinished_runs_until_all_are_terminal(tmp_path) -> None:

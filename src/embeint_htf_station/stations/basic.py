@@ -44,7 +44,7 @@ from embeint_htf_station.stations.scheduler import (
     find_active_run_by_id,
     run_lane_worker,
 )
-from embeint_htf_station.stations.command_receipts import CommandReceiptStore
+from embeint_htf_station.stations.command_receipts import CommandConflict, CommandReceiptStore
 from embeint_htf_station.messaging.report_outbox import ReportOutbox
 from embeint_htf_station.stations.stage_runner import StageRunner, StageScopedLogger as _StageScopedLogger, TestResult
 
@@ -102,6 +102,8 @@ class BasicStation:
             "infuse_provisioning": lambda stage: InfuseProvisioningStage(stage, self._programmers, self._settings),
             "simulated_programmer": lambda stage: SimulatedProgrammerStage(stage, self._programmers),
         })
+        from embeint_htf_station.stages.nordic_guided import guided_stage_factories
+        self._stage_factories.update(guided_stage_factories(settings, self._programmers, self._firmware_cache))
         if stage_factories:
             self._stage_factories.update(stage_factories)
         self._stage_runner = StageRunner(
@@ -181,7 +183,12 @@ class BasicStation:
                         self._report_outbox.acknowledge(str(payload.get("deliveryId", "")),
                             status=payload.get("status", "accepted"), reason=payload.get("reason"))
                         continue
-                    if not self._command_receipts.claim(command):
+                    try:
+                        claimed = self._command_receipts.claim(command)
+                    except CommandConflict:
+                        log.error("basic_station.conflicting_command_ignored", command_id=str(command.id))
+                        continue
+                    if not claimed:
                         log.info("basic_station.command_duplicate", command_id=str(command.id))
                         continue
 
@@ -445,6 +452,8 @@ class BasicStation:
     ) -> None:
         payload = Heartbeat(
             ts=datetime.now(UTC),
+            supportsCommandReceipts=True,
+            commandReceiptIds=list(self._command_receipts.receipt_ids()),
             status=status,
             currentRunId=run_id,
             activeLanes=[

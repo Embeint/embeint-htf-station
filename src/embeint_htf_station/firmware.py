@@ -66,6 +66,9 @@ class FirmwareCache:
         extracted = self._extract_file(firmware_id, version, archive, path_in_archive)
         return extracted
 
+    def get_archive(self, firmware_id: str, selector: str) -> Path:
+        return self._cache_archive(firmware_id, self._resolve(firmware_id, selector))
+
     def _resolve(self, firmware_id: str, selector: str) -> FirmwareVersion:
         selector = selector or "latest"
         url = (

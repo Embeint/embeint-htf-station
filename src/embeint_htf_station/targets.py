@@ -16,6 +16,10 @@ class TargetDeviceSettings:
 
 
 _TARGETS: dict[str, TargetDeviceSettings] = {
+    "nrf9151_xxca": TargetDeviceSettings(
+        hardware_id=HardwareIdTarget(address=0x00FF0204, words=2),
+        uicr_start_address=0x00FF8108,
+    ),
     "nrf54l15_m33": TargetDeviceSettings(
         hardware_id=HardwareIdTarget(address=0x00FFC304, words=2),
         uicr_start_address=0x00FFD500,

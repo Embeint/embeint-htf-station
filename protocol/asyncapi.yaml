@@ -203,7 +203,7 @@ components:
         epochId: { type: string, format: uuid }
         kind:
           type: string
-          enum: [epoch-register, epoch-heartbeat, operator-prompt-opened, operator-prompt-consume-requested, operator-prompt-cancelled, command-applied]
+          enum: [epoch-register, epoch-heartbeat, operator-prompt-opened, operator-prompt-consume-requested, operator-prompt-cancelled, command-applied, run-command-received]
         capabilities:
           type: array
           items: { type: string }
@@ -214,10 +214,27 @@ components:
         responseId: { type: string, format: uuid, nullable: true }
         controlVersion: { type: integer, nullable: true }
         commandId: { type: string, format: uuid, nullable: true }
+        configRevision: { type: integer, nullable: true }
+        runs:
+          type: array
+          description: Durable run-command receipt; all runs must match the pinned command and current process epoch.
+          items:
+            type: object
+            required: [runId, executionId, lane]
+            properties:
+              runId: { type: string, format: uuid }
+              executionId: { type: string, format: uuid }
+              lane: { type: string }
     Heartbeat:
       type: object
       required: [ts, status, activeLanes]
       properties:
+        supportsCommandReceipts: { type: boolean, nullable: true }
+        commandReceiptIds:
+          type: array
+          maxItems: 2048
+          description: Durable command receipt IDs; repeats acknowledge legacy starts without executing them again. Web starts use epoch-bound run-command-received events.
+          items: { type: string, format: uuid }
         ts:
           type: string
           format: date-time

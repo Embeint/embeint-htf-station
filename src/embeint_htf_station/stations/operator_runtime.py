@@ -18,6 +18,7 @@ from embeint_htf_station.operator import OperatorService, OperatorUnavailable
 from embeint_htf_station.operator_config import parse_operator_runtime
 from embeint_htf_station.stations.scheduler import LaneScheduler, QueuedRun, RunPlan
 from embeint_htf_station.stations.stage_runner import StageRunner, TestResult
+from embeint_htf_station.stations.command_receipts import CommandConflict
 
 log = structlog.get_logger(__name__)
 
@@ -63,6 +64,7 @@ class WebOperatorRuntime:
         self.recovered = False
         self._commands: asyncio.Queue[Any] = asyncio.Queue(maxsize=10000)
         self._aborted: set[str] = set()
+        self._processed_commands: set[Any] = set()
         self.scheduler = LaneScheduler(self.publisher, station._plans, self._run,
                                        self._publish_aborted, self._completed)
 
@@ -105,8 +107,6 @@ class WebOperatorRuntime:
                                     continue
                                 if command.kind not in {"run-plan", "run-batch"}:
                                     continue
-                                if not self.station._command_receipts.claim(command):
-                                    continue
                                 try:
                                     self._commands.put_nowait(command)
                                 except asyncio.QueueFull:
@@ -134,11 +134,59 @@ class WebOperatorRuntime:
             command = await self._commands.get()
             try:
                 await self.operator.ready.wait()
-                await self._enqueue(command)
+                await self._accept_command(command)
+            except CommandConflict:
+                log.error("operator_runtime.conflicting_command_ignored", command_id=str(command.id))
             except Exception:
                 log.error("operator_runtime.command_requires_reconciliation", command_id=str(command.id), exc_info=True)
+                try:
+                    await self._fail_command(command)
+                except Exception:
+                    log.error("operator_runtime.command_failure_report_pending", command_id=str(command.id), exc_info=True)
             finally:
                 self._commands.task_done()
+
+    async def _accept_command(self, command: Any) -> None:
+        payload = command.payload or {}
+        entries = payload.get("runs") if command.kind == "run-batch" else [payload]
+        if not isinstance(entries, list) or not entries or len(entries) > 64:
+            raise ConfigError("Invalid run command")
+        # A delayed command from a previous process must not acquire a receipt
+        # or start hardware in the new epoch.
+        if any(not isinstance(item, dict) or item.get("epochId") != self.operator.epoch_id for item in entries):
+            raise ConfigError("Run command belongs to another process epoch")
+        claimed = self.station._command_receipts.claim(command)
+        receipt_id = await self.operator.emit("run-command-received", commandId=str(command.id),
+            configRevision=payload.get("configRevision"), runs=[{
+                "runId": item.get("runId"), "executionId": item.get("executionId"),
+                "lane": self._command_lane(item),
+            } for item in entries])
+        async with asyncio.timeout(30):
+            await self.station._report_outbox.wait_accepted(receipt_id)
+        if claimed:
+            await self._enqueue(command)
+            self._processed_commands.add(command.id)
+        elif command.id not in self._processed_commands:
+            # A prior failed durable write/preparation never authorizes a later
+            # hardware retry. Finish the claimed command as interrupted instead.
+            await self._fail_command(command)
+
+    async def _fail_command(self, command: Any) -> None:
+        payload = command.payload or {}
+        entries = payload.get("runs") if command.kind == "run-batch" else [payload]
+        if not isinstance(entries, list):
+            return
+        for item in entries:
+            if isinstance(item, dict) and isinstance(item.get("runId"), str) and item.get("epochId") == self.operator.epoch_id:
+                now = datetime.now(UTC)
+                result = TestResult(item["runId"], item.get("dutId", "unknown"), "error", payload.get("configRevision"),
+                    now, now, (), self._command_lane(item), item.get("executionId"), item.get("epochId"))
+                await self.station._stage_runner.publish_result(self.publisher, result, result.lane)
+                self.station._command_receipts.complete_run(command.id, item["runId"])
+        self._processed_commands.add(command.id)
+
+    def _command_lane(self, item: dict) -> str:
+        return item.get("lane") or (next(iter(self.scheduler.queues)) if len(self.scheduler.queues) == 1 else "default")
 
     async def _publish_aborted(self, client: Any, run_id: str | None, dut_id: str, lane: str) -> None:
         metadata = self.prepared.get(run_id or "")
@@ -231,7 +279,7 @@ class WebOperatorRuntime:
                 if isinstance(item, dict) and isinstance(item.get("runId"), str):
                     now = datetime.now(UTC)
                     result = TestResult(item["runId"], item.get("dutId", "unknown"), "error", payload.get("configRevision"),
-                        now, now, (), item.get("lane", "default"), item.get("executionId"), item.get("epochId"))
+                        now, now, (), self._command_lane(item), item.get("executionId"), item.get("epochId"))
                     await self.station._stage_runner.publish_result(self.publisher, result, result.lane)
                     self.station._command_receipts.complete_run(command.id, item["runId"])
             return

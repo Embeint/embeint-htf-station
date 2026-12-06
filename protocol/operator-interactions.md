@@ -3,8 +3,10 @@
 Deploy compatible server support before enabling `runtime_schema: 2` with
 `operator.transport: web` and `required_capabilities: [operator-prompts-v1]`.
 Legacy YAML keeps the existing runtime. Transport is explicit: a web plan never
-falls back to desktop or standalone `run_once`. Tauro additionally requires its
-installed plugin's `tauro-validation-policy-v2` capability.
+falls back to desktop or standalone `run_once`. Shared Nordic production plans
+require `nordic-production-v1`, `infuse-validation-policy-v1`, and
+`run-command-receipts-v1`. The legacy Tauro plugin capability remains supported
+for older pinned plans.
 
 The station publishes `/interaction` events and receives `/cmd` commands at
 `htf/v1/{orgId}/{stationId}`. Use QoS 1 and never retain actions. Broker permissions
@@ -14,6 +16,7 @@ command receipts on local durable storage. A broker PUBACK is insufficient.
 | Event / command | Application receipt and effect |
 | --- | --- |
 | `epoch-register` | `operator-event-ack` establishes a fresh process epoch and fences unfinished old executions. |
+| `run-command-received` | `operator-event-ack` confirms the SDK's durable claim of an initial run command. It binds command ID, revision and every run/execution/lane to the current epoch. The SDK waits for acceptance before preparing the run; duplicate starts repeat the receipt without enqueueing again. |
 | `epoch-heartbeat` | Replaceable liveness snapshot with no durable receipt or reply; lists exact registered waiting identities. The first heartbeat after registration enables run submission. |
 | `operator-prompt-opened` | `operator-event-ack`; retries preserve delivery ID and prompt ID. Server renders only the pinned YAML definition. |
 | `operator-prompt-response` | `command-applied` stops command retry; the station also sends `operator-prompt-consume-requested`. Recording or delivering a choice alone grants nothing. |
@@ -60,3 +63,37 @@ Completion views accept only `run.dut_id` and `confirmed.infuse_id`. Confirmed
 IDs are nonzero 64-bit canonical hex strings, never JavaScript numbers. Production
 completion evidence is reported durably and validated by the server; dismissing
 the notice has no hardware meaning.
+
+## Shared Nordic and managed Infuse stages
+
+`nordic_wait_for_target` gates each bounded attempt behind a fresh Continue;
+`recover_before_identify: true` explicitly authorizes nRF91 erase/unlock within
+that attempt. The checked recovery, flash, modem-upgrade, validation and hardware-ID
+stages require the same connected MCU throughout the execution. Programmer
+`excluded_hardware_id` can reject a DK's onboard chip. Firmware stages reject
+unbootable nRF91 application-only images after recovery.
+
+`validation_policy` uses exact counts. Its optional
+`corrupted_output_fallback: exact_summary` accepts missing individual PASS records
+only when output corruption was detected and the final intact SYS:PASS summary
+matches the pinned count. Default `reject` preserves strict telemetry requirements.
+Explicit FAIL/ERROR, missing/bad completion and required modem identifiers are
+never repaired. Substituted tests do not gain PASS evidence or verified telemetry.
+`manual_pass_substitution: [LED]` still needs the separate later visual question.
+
+`infuse_reserve` supplies `infuse_board_id` as a nonzero UUID. The existing cloud
+provisioning API uses the project's Infuse integration credentials to look up the
+MCU, reuse an exact registration or reserve the modern project `infuse_id` pool.
+The cloud persists identity selection before creating a registration and confirms
+the returned MCU, board, organisation and ID. No API key reaches the station.
+`infuse_provisioning` with `provisioning_source: managed_infuse` writes the
+documented 64-bit little-endian ID at nRF9151 UICR 0xFF8108, and verifies both MCU
+and ID on the chip. Nonblank conflicting storage requires explicit reconciliation.
+`nordic_production_flash` verifies the same MCU and unchanged full UICR page;
+`infuse_commit` obtains the cloud's pool commit or reuse receipt and produces
+completion facts. Broker/HTTP recovery never repeats an uncertain hardware write.
+
+New desktop runtimes advertise `supportsCommandReceipts` and repeat durable
+`commandReceiptIds` in heartbeats. The cloud retries their starts until receipt;
+older runtimes keep legacy publication semantics. Web receipts always use the full
+epoch/execution handshake, even when heartbeat receipt IDs are present.

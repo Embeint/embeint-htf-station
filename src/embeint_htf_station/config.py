@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import field_validator, AliasChoices, BaseModel, Field, ValidationError, model_validator
+from pydantic import field_validator, AliasChoices, BaseModel, Field, StrictBool, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from embeint_htf_station.operator_config import OperatorPromptSettings, OperatorRuntimeSettings, ValidationPolicy, parse_operator_runtime
 
@@ -42,6 +42,8 @@ class StageSettings(BaseModel):
     http: HttpRequestSettings | None = None
     prompt: OperatorPromptSettings | None = None
     validation_policy: ValidationPolicy | None = None
+    recover_before_identify: StrictBool = False
+    infuse_board_id: str | None = None
     name: str
     kind: str = "print"
     message: str = "testing"
@@ -63,7 +65,7 @@ class StageSettings(BaseModel):
     constants: tuple[str, ...] = ()
     variables: tuple[str, ...] = ()
     record_version: str | None = None
-    provisioning_source: Literal["infuse_api", "id_pool"] = "infuse_api"
+    provisioning_source: Literal["infuse_api", "id_pool", "managed_infuse"] = "infuse_api"
     uicr: tuple[UicrWriteSettings, ...] = ()
     hardware_id_address: str | int | None = None
     hardware_id_words: int | None = None
@@ -73,6 +75,10 @@ class StageSettings(BaseModel):
 
     @model_validator(mode="after")
     def validate_exact_policy(self) -> Self:
+        if self.kind == "infuse_reserve":
+            from uuid import UUID
+            if self.infuse_board_id is None or UUID(self.infuse_board_id).int == 0:
+                raise ValueError("infuse_reserve requires a nonzero Infuse board UUID")
         if self.validation_policy:
             if self.number_of_tests is None or self.number_of_tests <= 0 or self.number_of_tests != len(self.tests) or len(set(self.tests)) != len(self.tests):
                 raise ValueError("exact validation requires a positive count matching unique required tests")
@@ -112,6 +118,7 @@ class ProgrammerSettings(BaseModel):
     serial_number: str | int | None = None
     target_device: str | None = None
     board: str | None = None
+    excluded_hardware_id: str | None = None
     rtt_channel: int = 0
     rtt_telnet_port: int = 19021
 
@@ -172,7 +179,7 @@ class Settings(BaseSettings):
     lanes: tuple[LaneSettings, ...] = ()
     plans: tuple[LanePlanSettings, ...] = ()
     operator_runtime: OperatorRuntimeSettings = Field(default_factory=OperatorRuntimeSettings)
-    capabilities: tuple[str, ...] = ("operator-prompts-v1",)
+    capabilities: tuple[str, ...] = ("operator-prompts-v1", "run-command-receipts-v1", "infuse-validation-policy-v1", "nordic-production-v1")
     web_stage_kinds: tuple[str, ...] | None = None
 
     @property
@@ -440,6 +447,7 @@ def parse_programmer_settings(data: dict[str, Any]) -> tuple[ProgrammerSettings,
             serial_number=raw_programmer.get("serial_number", raw_programmer.get("serialNumber")),
             target_device=_optional_str(raw_programmer.get("target_device", raw_programmer.get("targetDevice"))),
             board=_optional_str(raw_programmer.get("board")),
+            excluded_hardware_id=_optional_str(raw_programmer.get("excluded_hardware_id")),
             rtt_channel=int(raw_programmer.get("rtt_channel", raw_programmer.get("rttChannel", 0))),
             rtt_telnet_port=int(raw_programmer.get("rtt_telnet_port", raw_programmer.get("rttTelnetPort", 19021))),
         ))
@@ -472,6 +480,8 @@ def _parse_stage_settings_item_unchecked(
     return StageSettings(
         prompt=raw_stage.get("prompt"),
         validation_policy=raw_stage.get("validation_policy"),
+        recover_before_identify=raw_stage.get("recover_before_identify", False),
+        infuse_board_id=raw_stage.get("infuse_board_id"),
         name=name.strip(),
         kind=str(raw_stage.get("kind", "print")),
         message=str(raw_stage.get("message", "testing")),
@@ -620,6 +630,23 @@ def _parse_yaml_text(text: str, path: Path) -> dict[str, Any]:
                 OperatorPromptSettings.model_validate(prompt)
             if prompts and raw_runtime.operator is None:
                 raise ValueError("prompt plans require explicit operator transport")
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                for stage in group.get("stages") or []:
+                    if not isinstance(stage, dict):
+                        continue
+                    kind = stage.get("kind", "")
+                    if (isinstance(kind, str) and kind.startswith("nordic_") or kind in {"infuse_reserve", "infuse_commit"}
+                        or stage.get("provisioning_source") == "managed_infuse"):
+                        if (raw_runtime.operator is None or raw_runtime.operator.transport != "web"
+                            or "nordic-production-v1" not in raw_runtime.required_capabilities):
+                            raise ValueError("Shared Nordic stages require web transport and nordic-production-v1")
+                    if "validation_policy" in stage:
+                        ValidationPolicy.model_validate(stage["validation_policy"])
+                        if ("corrupted_output_fallback" in stage["validation_policy"]
+                            and "infuse-validation-policy-v1" not in raw_runtime.required_capabilities):
+                            raise ValueError("Corrupted-output policy requires infuse-validation-policy-v1")
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""

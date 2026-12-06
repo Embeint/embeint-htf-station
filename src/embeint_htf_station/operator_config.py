@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, StrictInt, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator, model_validator
 
 
 class OperatorChoice(BaseModel):
@@ -42,6 +42,8 @@ class ValidationPolicy(BaseModel):
     model_config = {"extra": "forbid", "hide_input_in_errors": True}
     completion_count: Literal["exact"]
     manual_pass_substitution: tuple[Literal["LED"], ...] = ()
+    corrupted_output_fallback: Literal["reject", "exact_summary"] = "reject"
+    required_modem_identifiers: StrictBool = False
 
     @field_validator("manual_pass_substitution")
     @classmethod

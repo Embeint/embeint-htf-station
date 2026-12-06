@@ -38,6 +38,10 @@ class InfuseValidationState:
     infuse_id: str | None = None
     lines_seen: int = 0
     conflicting_values: set[tuple[str, str]] = field(default_factory=set)
+    corrupted_output: bool = False
+    completion_level: str | None = None
+    completion_valid: bool = False
+    summary_substituted_tests: set[str] = field(default_factory=set)
 
     @property
     def complete(self) -> bool:
@@ -78,6 +82,9 @@ class InfuseValidationStage:
                 timeout=self._settings.test_timeout_seconds,
             )
             _validate_infuse_state(state, self._settings)
+            if state.summary_substituted_tests:
+                await logger.log("warning", "Corrupted RTT output: accepting exact firmware completion summary; "
+                    "individual PASS records missing: " + ", ".join(sorted(state.summary_substituted_tests)))
             for hook in self._hooks:
                 await hook.validate(state, logger)
             if state.infuse_id is not None:
@@ -129,6 +136,11 @@ class InfuseValidationStage:
         async with transport as opened:
             async for line in opened.lines():
                 await logger.log("info", line)
+                if line.strip().split(":", 3)[1:] == ["SYS", "INFO", "Starting"]:
+                    failures = set(state.failed_tests) if self._settings.validation_policy else set()
+                    fresh = InfuseValidationState(required_tests=set(self._settings.tests), failed_tests=failures)
+                    state.__dict__.update(fresh.__dict__)
+                    await logger.log("info", "validation boot started; stale telemetry discarded, explicit policy failures retained")
                 parse_infuse_line(line, state)
                 if state.complete:
                     return
@@ -212,6 +224,7 @@ class JLinkRttClientTransport:
             # our JLinkExe session before allowing the client to connect.
             self._client = await asyncio.create_subprocess_exec(
                 *self.rtt_client_command(),
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
@@ -306,6 +319,8 @@ class JLinkRttClientTransport:
 
 def parse_infuse_line(line: str, state: InfuseValidationState) -> None:
     state.lines_seen += 1
+    if "\ufffd" in line or "\x00" in line or "discarded oversized" in line:
+        state.corrupted_output = True
     match = _INFUSE_LINE.match(line.strip())
     if match is None:
         return
@@ -313,6 +328,10 @@ def parse_infuse_line(line: str, state: InfuseValidationState) -> None:
     test = match.group("test")
     level = match.group("level")
     payload = match.group("payload")
+    # Corrupted records cannot verify telemetry or a completion summary. Keep
+    # explicit firmware failures even when their explanatory text is damaged.
+    if ("\ufffd" in line or "\x00" in line) and level not in {"FAIL", "ERROR"}:
+        return
 
     if test == "SYS" and level == "VAL" and payload.startswith("INFUSE_ID:"):
         state.infuse_id = payload.split(":", 1)[1]
@@ -341,6 +360,8 @@ def parse_infuse_line(line: str, state: InfuseValidationState) -> None:
         if success:
             state.success_passed = int(success.group("passed"))
             state.success_total = int(success.group("total"))
+            state.completion_level = level
+            state.completion_valid = _SUCCESS_LINE.fullmatch(payload.strip()) is not None
 
 
 async def _bounded_output_lines(stream: asyncio.StreamReader) -> AsyncIterator[str]:
@@ -456,8 +477,27 @@ def _validate_infuse_state(state: InfuseValidationState, settings: StageSettings
         raise InfuseValidationError(f"Infuse reported {state.success_passed}/{state.success_total} passed")
 
     policy = settings.validation_policy
+    if policy:
+        if not state.completion_valid or state.completion_level != "PASS" or state.success_total != settings.number_of_tests:
+            raise InfuseValidationError("Final SYS:PASS completion must match the pinned validation count")
+        if policy.required_modem_identifiers:
+            modem = {key.upper(): value.strip() for key, value in state.values.get("MODEM", {}).items()}
+            if (state.conflicting_values & {("MODEM", "imei"), ("MODEM", "sim_iccid"), ("MODEM", "iccid")}
+                or modem.get("SIM_ICCID") and modem.get("ICCID") and modem["SIM_ICCID"] != modem["ICCID"]):
+                raise InfuseValidationError("Conflicting required modem identifiers")
+            if not modem.get("IMEI") or not (modem.get("SIM_ICCID") or modem.get("ICCID")):
+                raise InfuseValidationError("Missing required modem identifiers")
+            if re.fullmatch(r"[0-9]{15}", modem["IMEI"]) is None or re.fullmatch(r"[0-9]{18,22}", modem.get("SIM_ICCID") or modem["ICCID"]) is None:
+                raise InfuseValidationError("Malformed required modem identifiers")
     substitution = set(policy.manual_pass_substitution) if policy else set()
+    if policy and state.completion_level == "PASS":
+        substitution.add("SYS")
     missing = sorted(state.required_tests - state.passed_tests - substitution)
+    if missing and policy and policy.corrupted_output_fallback == "exact_summary" and state.corrupted_output:
+        # Completion is firmware evidence only. Never add per-test PASS records
+        # or mark telemetry from a missing test as verified.
+        state.summary_substituted_tests = set(missing)
+        missing = []
     if missing:
         raise InfuseValidationError(f"required Infuse tests did not pass: {', '.join(missing)}")
 

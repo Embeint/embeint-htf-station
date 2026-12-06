@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -8,6 +9,10 @@ from uuid import UUID, uuid4
 
 from embeint_htf_station.config import Settings
 from embeint_htf_station.contracts.mqtt import Command
+
+
+class CommandConflict(ValueError):
+    """A command ID was reused for another immutable command."""
 
 
 @dataclass(frozen=True)
@@ -23,6 +28,7 @@ class CommandReceipt:
     kind: str
     state: str
     runs: tuple[ReceiptRun, ...]
+    fingerprint: str | None = None
 
 
 class CommandReceiptStore:
@@ -37,7 +43,12 @@ class CommandReceiptStore:
     def claim(self, command: Command) -> bool:
         self._directory.mkdir(parents=True, exist_ok=True)
         receipt_path = self._path(command.id)
-        receipt = CommandReceipt(command.id, command.kind, "pending", _command_runs(command))
+        canonical = command.model_dump(mode="json")
+        payload = canonical.get("payload")
+        if command.kind == "run-batch" and isinstance(payload, dict) and isinstance(payload.get("runs"), list):
+            payload["runs"] = sorted(payload["runs"], key=lambda run: json.dumps(run, sort_keys=True))
+        fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
+        receipt = CommandReceipt(command.id, command.kind, "pending", _command_runs(command), fingerprint)
         content = self._serialize(receipt)
         temporary = self._directory / f".{command.id}.{uuid4().hex}.tmp"
         descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -49,6 +60,9 @@ class CommandReceiptStore:
         try:
             os.link(temporary, receipt_path)
         except FileExistsError:
+            existing = self._read(receipt_path)
+            if existing.fingerprint is not None and existing.fingerprint != fingerprint:
+                raise CommandConflict("Conflicting command ID reuse")
             return False
         finally:
             temporary.unlink(missing_ok=True)
@@ -61,6 +75,12 @@ class CommandReceiptStore:
             return ()
         receipts = (self._read(path) for path in self._directory.glob("*.receipt"))
         return tuple(receipt for receipt in receipts if receipt.state == "pending")
+
+    def receipt_ids(self) -> tuple[UUID, ...]:
+        if not self._directory.exists():
+            return ()
+        return tuple(UUID(path.stem) for path in sorted(self._directory.glob("*.receipt"),
+            key=lambda path: path.stat().st_mtime_ns, reverse=True)[:2048])
 
     def complete_run(self, command_id: UUID, run_id: str) -> None:
         receipt = self._read(self._path(command_id))
@@ -86,6 +106,7 @@ class CommandReceiptStore:
                 kind=str(payload["kind"]),
                 state=str(payload["state"]),
                 runs=tuple(ReceiptRun(**run) for run in payload.get("runs", [])),
+                fingerprint=payload.get("fingerprint"),
             )
         except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             return CommandReceipt(UUID(path.stem), "legacy", "completed", ())

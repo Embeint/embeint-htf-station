@@ -11,6 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field
 class ContractModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
+class OperatorInteractionRunsItem(ContractModel):
+    run_id: UUID = Field(alias="runId")
+    execution_id: UUID = Field(alias="executionId")
+    lane: str = Field(...)
+
 class HeartbeatActiveLanesItem(ContractModel):
     lane: str = Field(...)
     run_id: UUID | None = Field(default=None, alias="runId")
@@ -93,15 +98,19 @@ class OperatorInteractionIdentity(ContractModel):
 class OperatorInteraction(ContractModel):
     delivery_id: UUID = Field(alias="deliveryId")
     epoch_id: UUID = Field(alias="epochId")
-    kind: Literal['epoch-register', 'epoch-heartbeat', 'operator-prompt-opened', 'operator-prompt-consume-requested', 'operator-prompt-cancelled', 'command-applied'] = Field(...)
+    kind: Literal['epoch-register', 'epoch-heartbeat', 'operator-prompt-opened', 'operator-prompt-consume-requested', 'operator-prompt-cancelled', 'command-applied', 'run-command-received'] = Field(...)
     capabilities: list[str] | None = Field(default=None, alias="capabilities")
     waiting: list[OperatorInteractionIdentity] | None = Field(default=None, alias="waiting")
     identity: OperatorInteractionIdentity | None = Field(default=None, alias="identity")
     response_id: UUID | None = Field(default=None, alias="responseId")
     control_version: int | None = Field(default=None, alias="controlVersion")
     command_id: UUID | None = Field(default=None, alias="commandId")
+    config_revision: int | None = Field(default=None, alias="configRevision")
+    runs: list[OperatorInteractionRunsItem] | None = Field(default=None, alias="runs")
 
 class Heartbeat(ContractModel):
+    supports_command_receipts: bool | None = Field(default=None, alias="supportsCommandReceipts")
+    command_receipt_ids: list[UUID] | None = Field(default=None, alias="commandReceiptIds")
     ts: datetime = Field(...)
     status: Literal['idle', 'running', 'error'] = Field(...)
     current_run_id: UUID | None = Field(default=None, alias="currentRunId")
