@@ -120,7 +120,7 @@ class FirmwareFlashStage:
             await self._command_runner(
                 _nrfutil_device_command((
                     "program", "--firmware", str(firmware_path),
-                    "--options", "chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,verify=VERIFY_READ",
+                    "--options", f"chip_erase_mode={self._settings.chip_erase_mode},verify=VERIFY_READ",
                 ), programmer),
                 logger,
             )

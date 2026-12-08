@@ -229,12 +229,24 @@ Files may be nested inside the archive. Include a subdirectory in `path` to
 narrow the match, such as `build/steller-asset_tracker-*.hex`. The programmer
 receives the resolved file with its actual filename.
 
-Firmware programming explicitly uses
-`chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,verify=VERIFY_READ`.
-Only ranges touched by the image are erased, preserving UICR provisioning when
-the image contains no UICR records. An image containing UICR records can still
-overwrite that storage. Use a separate `recover` stage when a full erase is
-required; programming no longer relies on nrfutil's default full-chip erase.
+Firmware programming uses read verification and an explicit `chip_erase_mode`.
+The default remains `ERASE_ALL`, which erases core flash and UICR, preserving
+existing station behaviour. For flashing **after provisioning**, set the stage's
+`chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE`. Only ranges touched by the
+image are then erased, preserving UICR when the image contains no UICR records.
+An image containing UICR records can still overwrite that storage. Untouched
+application data also remains; recover before provisioning if a clean board is
+required. `ERASE_NONE` and `ERASE_CTRL_AP` are also accepted; unknown values fail
+configuration validation. This setting only applies to `firmware_flash` and
+does not change a separate recover stage.
+
+```yaml
+  - name: Flash provisioned release
+    kind: firmware_flash
+    firmware_id: your-release-id
+    path: release.hex
+    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+```
 
 ## Project ID pools
 
