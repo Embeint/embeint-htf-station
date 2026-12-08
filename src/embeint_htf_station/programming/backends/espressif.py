@@ -8,7 +8,9 @@ runs, and ``touched_ranges`` must be requested explicitly.
 
 Scope: ESP32, ESP32-S2, ESP32-S3, ESP32-C2, ESP32-C3, ESP32-C6 and ESP32-H2 over
 a serial port (USB-UART bridge or USB-Serial/JTAG). Addresses are SPI flash
-offsets. Flash encryption, secure boot and eFuse programming are out of scope.
+offsets. read_identity returns the factory MAC from ``espefuse summary``.
+Permanent Infuse ID storage in eFuse lives in :mod:`.esp_efuse`; flash
+encryption, secure boot and other eFuse programming are out of scope.
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ CAPABILITIES = Capabilities(
     probe_kinds=frozenset({"serial"}),
     operations=frozenset({
         Operation.PROGRAM, Operation.ERASE, Operation.RESET, Operation.READ_MEMORY, Operation.VERIFY,
+        Operation.READ_IDENTITY,
     }),
     program_erase_modes=frozenset({EraseMode.TOUCHED_RANGES, EraseMode.ALL}),
     standalone_erase_modes=frozenset({EraseMode.ALL}),
@@ -48,6 +51,7 @@ CAPABILITIES = Capabilities(
         "write-flash always erases the 4 KiB sectors it writes, so erase_mode none is rejected.",
         "Images are written with --flash-mode/--flash-freq/--flash-size keep so bytes match the image.",
         "read_memory reads SPI flash offsets (read-flash).",
+        "read_identity returns the factory MAC (espefuse summary) as 12 lowercase hex digits.",
     ),
 )
 
@@ -135,3 +139,10 @@ class EsptoolBackend(CliBackend):
             return (*self.base_args("no-reset"), "read-flash", f"0x{address:X}", str(length), str(path))
 
         return await self._read_to_file(command, address, length, logger)
+
+
+    async def read_identity(self, logger: StageLogger) -> str:
+        from embeint_htf_station.programming.backends.esp_efuse import espefuse_args, parse_factory_mac, summary_json
+
+        output = await self._run((*espefuse_args(self), "summary", "--format", "json"), logger)
+        return parse_factory_mac(summary_json(output.stdout))

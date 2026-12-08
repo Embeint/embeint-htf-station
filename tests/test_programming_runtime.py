@@ -351,11 +351,33 @@ def test_multi_vendor_sample_selects_explicit_backends_and_erase(monkeypatch: py
     monkeypatch.setenv("HTF_STATION_ID", "station-1")
     settings = load_settings_from_yaml(Path(__file__).parents[1] / "samples/multi-vendor-programming/config.yaml")
     backends = {programmer.name: create_backend(programmer).name for programmer in settings.programmers}
-    assert backends == {"nordic": "nrfutil", "stm32": "stm32cubeprogrammer", "esp32": "esptool", "nxp": "blhost"}
+    assert backends == {"nordic": "nrfutil", "stm32": "stm32cubeprogrammer", "esp32": "esptool", "nxp": "blhost",
+                        "openocd_dap": "openocd", "openocd_jlink": "openocd"}
     stages = {stage.name: stage for plan in settings.plans for stage in plan.stages}
     assert stages["ESP32 flash merged image"].erase_mode == "touched_ranges"
     assert stages["NXP flash application"].erase_mode is None  # no erase; the plan erases explicitly first
     assert stages["STM32 flash application"].load_address == 0x08000000
+    assert stages["ESP32 burn Infuse ID"].efuse_burn is True
+    assert stages["CMSIS-DAP flash application (no erase)"].erase_mode is None
+
+
+async def test_multi_vendor_sample_nordic_release_lane_passes_protection_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sample's range-erased Nordic release with a protected UICR must be runnable (simulated)."""
+    from embeint_htf_station.config import load_settings_from_yaml
+
+    monkeypatch.setenv("HTF_ORG_ID", "org-1")
+    monkeypatch.setenv("HTF_STATION_ID", "station-1")
+    settings = load_settings_from_yaml(Path(__file__).parents[1] / "samples/multi-vendor-programming/config.yaml")
+    stage_settings = next(stage for plan in settings.plans for stage in plan.stages
+                          if stage.name == "Nordic flash release")
+    image = write_hex(tmp_path / "zephyr.hex", [data_record(0x0000, b"\x00" * 16)])
+    runner = FakeRunner()
+    stage = FirmwareFlashStage(stage_settings, {p.name: p for p in settings.programmers}, Firmware(image), runner)
+    logger = Logger()
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "passed", logger.entries
+    assert "chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE" in runner.commands[0][6]
 
 
 async def test_hardware_id_on_legacy_jlink_keeps_jlinkexe_reader_for_non_nordic_targets(

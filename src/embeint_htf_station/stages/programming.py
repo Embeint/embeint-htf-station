@@ -87,7 +87,18 @@ def preflight_program(settings: StageSettings, backend: ProgrammingBackend) -> t
     return erase, vendor
 
 
-def program_request(settings: StageSettings, image: Path, backend: ProgrammingBackend) -> ProgramRequest:
+def protected_regions(settings: StageSettings, context: StageContext | None = None) -> tuple[MemoryRegion, ...]:
+    """Configured protected regions plus regions recorded earlier in this run (e.g. by provisioning)."""
+    regions = [MemoryRegion(region.address, region.address + region.size, region.name)
+               for region in settings.protected_regions]
+    if context is not None:
+        regions.extend(MemoryRegion(start, end, name) for name, start, end in context.protected_regions)
+    return tuple(regions)
+
+
+def program_request(
+    settings: StageSettings, image: Path, backend: ProgrammingBackend, context: StageContext | None = None,
+) -> ProgramRequest:
     erase, vendor = resolve_erase(settings, backend)
     return ProgramRequest(
         image=image,
@@ -95,12 +106,17 @@ def program_request(settings: StageSettings, image: Path, backend: ProgrammingBa
         verify=settings.verify,
         reset_after=settings.reset_after,
         load_address=settings.load_address,
-        protected_regions=tuple(
-            MemoryRegion(region.address, region.address + region.size, region.name)
-            for region in settings.protected_regions
-        ),
+        protected_regions=protected_regions(settings, context),
         vendor_erase_mode=vendor,
     )
+
+
+def reject_destructive_with_protected(settings: StageSettings, context: StageContext, operation: str) -> None:
+    """Whole-device erase/recover cannot preserve protected data, so refuse instead of ignoring it."""
+    regions = protected_regions(settings, context)
+    if regions:
+        names = ", ".join(region.describe() for region in regions)
+        raise ProgrammingStageError(f"{operation} would erase protected regions: {names}")
 
 
 def required_value(value: str | None, field_name: str) -> str:
@@ -174,7 +190,7 @@ class FirmwareFlashStage(_BackendStage):
         await logger.log("info", f"resolving firmware {firmware_id} ({self._settings.firmware_version})")
         firmware_path = self._firmware_cache.get_file(firmware_id, self._settings.firmware_version, path_in_archive)
         await logger.log("info", f"using firmware file {firmware_path}")
-        request = program_request(self._settings, firmware_path, backend)
+        request = program_request(self._settings, firmware_path, backend, context)
         await logger.log("info", f"erase_mode={request.vendor_erase_mode or request.erase.value}, verify={request.verify}")
         await backend.program(request, logger)
 
@@ -186,6 +202,7 @@ class McuEraseStage(_BackendStage):
         mode = self._settings.erase_mode
         if mode is None or mode == "none":
             raise ProgrammingStageError("mcu_erase requires an explicit erase_mode (all)")
+        reject_destructive_with_protected(self._settings, context, "mcu_erase")
         backend = self._backend()
         await logger.log("info", backend.describe())
         await backend.erase(EraseMode(mode), logger)
@@ -193,6 +210,7 @@ class McuEraseStage(_BackendStage):
 
 class McuRecoverStage(_BackendStage):
     async def _operate(self, logger: StageLogger, context: StageContext) -> None:
+        reject_destructive_with_protected(self._settings, context, "recover")
         backend = self._backend()
         await logger.log("info", backend.describe())
         await backend.recover(logger)

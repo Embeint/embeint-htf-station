@@ -14,10 +14,16 @@ from embeint_htf_station.config import ProgrammerSettings, Settings, StageSettin
 from embeint_htf_station.http_client import open_no_redirect as urlopen
 from embeint_htf_station.stages.id_pool import IdPoolError, allocate_variables, store_reservation
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageOutputValue, StageResult
-from embeint_htf_station.programming.interface import ProgrammingError
+from embeint_htf_station.programming.interface import MemoryRegion, ProgrammingError, check_protected_regions
 from embeint_htf_station.programming.registry import BackendFactory, create_backend
 from embeint_htf_station.programming.runner import CommandRunner
-from embeint_htf_station.stages.programming import preflight_program, program_request, resolve_programmer
+from embeint_htf_station.stages.programming import (
+    preflight_program,
+    program_request,
+    protected_regions,
+    resolve_erase,
+    resolve_programmer,
+)
 from embeint_htf_station.targets import supported_target_devices, target_device_settings
 
 
@@ -56,8 +62,14 @@ class InfuseProvisioningStage:
         try:
             programmer = resolve_programmer(self._settings, self._programmers)
             backend = create_backend(programmer, self._run_command, self._backends)
-            # Reject an invalid erase policy before reserving IDs or calling Infuse.
+            # Reject an invalid erase policy, or writes into protected data, before
+            # reserving IDs or calling Infuse.
             preflight_program(self._settings, backend)
+            planned = self._planned_regions(programmer)
+            erase, _vendor = resolve_erase(self._settings, backend)
+            granularity = getattr(backend, "erase_granularity", lambda: None)()
+            check_protected_regions(planned, protected_regions(self._settings, context), erase, granularity,
+                                    backend.name)
             dut_id = context.dut_id
             requested_keys = _requested_provisioning_keys(self._settings)
             hardware_id_value = context.get_output_value("hardware_id")
@@ -91,7 +103,11 @@ class InfuseProvisioningStage:
                 )
 
             # Same explicit erase policy as firmware_flash: no erase unless requested.
-            await backend.program(program_request(self._settings, hex_path, backend), logger)
+            await backend.program(program_request(self._settings, hex_path, backend, context), logger)
+            # Later programming stages in this run must not write or erase what was provisioned.
+            for write in writes:
+                context.protect_region(f"{self._settings.name}:{write.name}", write.address,
+                                       write.address + write.width_bits // 8)
             outcome = "passed"
             await logger.log("info", "stage passed")
         except (InfuseProvisioningError, IdPoolError, ProgrammingError, OSError) as exc:
@@ -105,7 +121,9 @@ class InfuseProvisioningStage:
             finished_at=datetime.now(UTC),
         )
 
-    def _resolve_infuse_values(self, programmer: ProgrammerSettings | None, hardware_id: str) -> dict[str, str]:
+    def _resolve_infuse_values(
+        self, programmer: ProgrammerSettings | None, hardware_id: str, keys: tuple[str, ...] | None = None,
+    ) -> dict[str, str]:
         url = (
             f"{self._station_settings.api_base_url.rstrip('/')}/api/v1/stations/"
             f"{self._station_settings.station_id}/infuse/provision"
@@ -115,7 +133,7 @@ class InfuseProvisioningStage:
             "targetDevice": programmer.target_device if programmer else "",
             "board": programmer.board if programmer and programmer.board else "",
             "boardPool": self._settings.board_pool or "",
-            "requestedKeys": list(_requested_provisioning_keys(self._settings)),
+            "requestedKeys": list(keys if keys is not None else _requested_provisioning_keys(self._settings)),
         }
         request = Request(
             url,
@@ -178,6 +196,38 @@ class InfuseProvisioningStage:
                 f"constants requested but not mapped to UICR writes: {', '.join(missing_constants)}",
             )
         return tuple(writes)
+
+    def _planned_regions(self, programmer: ProgrammerSettings | None) -> tuple[MemoryRegion, ...]:
+        """Address ranges the UICR writes will cover; values are not needed."""
+        if not self._settings.uicr:
+            requested = ", ".join(self._settings.constants) if self._settings.constants else "none"
+            raise InfuseProvisioningError(
+                "infuse_provisioning requires explicit uicr entries with name, bytes/width_bits, value, and endian "
+                f"(requested constants: {requested})",
+            )
+        start = _uicr_start_address(programmer)
+        regions: list[MemoryRegion] = []
+        offset = 0
+        for write in self._settings.uicr:
+            if write.width_bits not in {8, 16, 32, 64}:
+                raise InfuseProvisioningError(
+                    f"UICR write {write.name} has unsupported width_bits {write.width_bits}; use bytes 1, 2, 4, or 8",
+                )
+            size = write.width_bits // 8
+            if write.address is not None:
+                address = _parse_int(write.address, f"uicr.{write.name}.address")
+            elif start is not None:
+                address = start + offset
+            else:
+                supported = ", ".join(supported_target_devices())
+                target_device = programmer.target_device if programmer else None
+                raise InfuseProvisioningError(
+                    f"no UICR start address configured for target_device={target_device!r}; "
+                    f"supported target devices: {supported}",
+                )
+            offset += size
+            regions.append(MemoryRegion(address, address + size, f"{self._settings.name}:{write.name or 'uicr'}"))
+        return tuple(regions)
 
     def _write_hex_file(self, writes: tuple[UicrWrite, ...], dut_id: str | None) -> Path:
         cache_dir = Path(self._station_settings.firmware_cache_dir).parent / "provisioning"

@@ -13,6 +13,7 @@ from embeint_htf_station.config import ProgrammerSettings
 from embeint_htf_station.programming.backends.espressif import EsptoolBackend
 from embeint_htf_station.programming.backends.nordic import NrfutilBackend
 from embeint_htf_station.programming.backends.nxp import BlhostBackend
+from embeint_htf_station.programming.backends.openocd import OpenOcdBackend
 from embeint_htf_station.programming.backends.stm32 import Stm32CubeProgrammerBackend
 from embeint_htf_station.programming.interface import Capabilities, ProgrammingBackend, ProgrammingError
 from embeint_htf_station.programming.runner import CommandRunner
@@ -24,6 +25,7 @@ _BUILTIN: dict[str, BackendFactory] = {
     Stm32CubeProgrammerBackend.name: Stm32CubeProgrammerBackend,
     EsptoolBackend.name: EsptoolBackend,
     BlhostBackend.name: BlhostBackend,
+    OpenOcdBackend.name: OpenOcdBackend,
 }
 _REGISTERED: dict[str, BackendFactory] = {}
 LEGACY_BACKEND = NrfutilBackend.name

@@ -84,6 +84,8 @@ class StageSettings(BaseModel):
     reset_after: bool = False
     load_address: int | None = None
     protected_regions: tuple[ProtectedRegionSettings, ...] = ()
+    #: Explicit consent for irreversible eFuse burning (infuse_efuse_provisioning).
+    efuse_burn: bool = False
     number_of_tests: int | None = None
     test_timeout_seconds: float = 60.0
     tests: tuple[str, ...] = ()
@@ -162,6 +164,8 @@ class ProgrammerSettings(BaseModel):
     executable: str | None = None
     timeout_seconds: float = Field(default=600.0, gt=0, le=3600)
     flash_sector_size: int | None = Field(default=None, gt=0)
+    #: OpenOCD target configuration script, e.g. target/stm32f4x.cfg.
+    target_config: str | None = None
 
 
 class LaneSettings(BaseModel):
@@ -503,6 +507,7 @@ _PROGRAMMER_FIELDS = {
     "executable": ("executable",),
     "timeout_seconds": ("timeout_seconds", "timeoutSeconds"),
     "flash_sector_size": ("flash_sector_size", "flashSectorSize"),
+    "target_config": ("target_config", "targetConfig"),
 }
 
 
@@ -565,6 +570,7 @@ def _parse_stage_settings_item_unchecked(
         reset_after=_bool(raw_stage.get("reset_after", raw_stage.get("resetAfter", False)), "reset_after"),
         load_address=raw_stage.get("load_address", raw_stage.get("loadAddress")),
         protected_regions=_protected_regions(raw_stage.get("protected_regions", raw_stage.get("protectedRegions"))),
+        efuse_burn=_bool(raw_stage.get("efuse_burn", raw_stage.get("efuseBurn", False)), "efuse_burn"),
         number_of_tests=_optional_int(raw_stage.get("number_of_tests", raw_stage.get("numberOfTests"))),
         test_timeout_seconds=float(
             raw_stage.get("test_timeout_seconds", raw_stage.get("testTimeoutSeconds", 60)),

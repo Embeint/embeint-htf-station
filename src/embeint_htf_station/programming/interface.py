@@ -22,6 +22,8 @@ class Operation(StrEnum):
     RECOVER = "recover"
     RESET = "reset"
     READ_MEMORY = "read_memory"
+    #: Read the chip's factory hardware identity (e.g. ESP32 factory MAC).
+    READ_IDENTITY = "read_identity"
     VERIFY = "verify"
 
 
@@ -34,6 +36,12 @@ class EraseMode(StrEnum):
     NONE = "none"
     TOUCHED_RANGES = "touched_ranges"
     ALL = "all"
+
+
+#: Erase unit assumed when neither the tool nor the programmer states one. It is
+#: at least the largest flash sector of the supported families (STM32F7 256 KiB
+#: sectors), so rounding to it over-approximates what a tool may erase.
+CONSERVATIVE_ERASE_UNIT = 256 * 1024
 
 
 class ProgrammingError(RuntimeError):
@@ -139,6 +147,7 @@ class ProgrammingBackend(Protocol):
     async def recover(self, logger: StageLogger) -> None: ...
     async def reset(self, logger: StageLogger) -> None: ...
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes: ...
+    async def read_identity(self, logger: StageLogger) -> str: ...
 
 
 def require_operation(capabilities: Capabilities, operation: Operation) -> None:
@@ -159,8 +168,7 @@ def check_protected_regions(
     """Reject programming that would write or erase a protected region.
 
     Called before any tool runs. ``granularity`` is the erase unit used for
-    ``touched_ranges``; when unknown, range erase near protected data cannot be
-    proven safe and is rejected.
+    ``touched_ranges``; when unknown, :data:`CONSERVATIVE_ERASE_UNIT` is assumed.
     """
     if not protected:
         return
@@ -174,16 +182,18 @@ def check_protected_regions(
                     f"firmware image writes {region.describe()}, overlapping protected region {guarded.describe()}",
                 )
     if erase is EraseMode.TOUCHED_RANGES:
-        if granularity is None:
-            raise ProgrammingError(
-                f"backend {backend} chooses erase pages itself; set programmer flash_sector_size so "
-                "touched-range erase can be checked against protected_regions",
-            )
+        # Tools that choose erase pages themselves may erase whole sectors around
+        # each written range. Without a stated size, assume the conservative unit.
+        unit = granularity or CONSERVATIVE_ERASE_UNIT
+        source = f"{unit}-byte sectors" if granularity else (
+            f"assumed {unit}-byte erase unit; set programmer flash_sector_size to the largest sector size for "
+            f"backend {backend} to narrow this"
+        )
         for region in image_regions:
-            erased = region.aligned(granularity)
+            erased = region.aligned(unit)
             for guarded in protected:
                 if erased.overlaps(guarded):
                     raise ProgrammingError(
-                        f"touched-range erase of {erased.describe()} ({granularity}-byte sectors) "
+                        f"touched-range erase of {erased.describe()} ({source}) "
                         f"would erase protected region {guarded.describe()}",
                     )

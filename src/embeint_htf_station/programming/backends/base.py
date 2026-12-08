@@ -149,6 +149,10 @@ class CliBackend:
         require_operation(self.capabilities, Operation.READ_MEMORY)
         raise UnsupportedOperationError(f"backend {self.name} does not support read_memory")
 
+    async def read_identity(self, logger: StageLogger) -> str:
+        require_operation(self.capabilities, Operation.READ_IDENTITY)
+        raise UnsupportedOperationError(f"backend {self.name} does not support read_identity")
+
     async def _read_to_file(
         self, args_for: Callable[[Path], Sequence[str]], address: int, length: int, logger: StageLogger,
     ) -> bytes:

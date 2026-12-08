@@ -50,9 +50,10 @@ def app_hex(tmp_path: Path) -> Path:
 
 # -- registry and capabilities -------------------------------------------
 
-def test_builtin_capabilities_cover_four_vendors_and_default_to_no_implicit_erase() -> None:
+def test_builtin_capabilities_cover_vendors_and_default_to_no_implicit_erase() -> None:
     capabilities = {item.backend: item for item in builtin_capabilities()}
-    assert set(capabilities) == {"nrfutil", "stm32cubeprogrammer", "esptool", "blhost"}
+    assert set(capabilities) == {"nrfutil", "stm32cubeprogrammer", "esptool", "blhost", "openocd"}
+    assert EraseMode.NONE in capabilities["openocd"].program_erase_modes
     # esptool is the only backend that cannot program without erasing.
     assert EraseMode.NONE not in capabilities["esptool"].program_erase_modes
     for name in ("nrfutil", "stm32cubeprogrammer", "blhost"):
@@ -76,8 +77,8 @@ def test_legacy_jlink_programmer_with_foreign_target_requires_explicit_backend(t
 def test_non_jlink_kind_is_never_inferred_and_unknown_backend_lists_available() -> None:
     with pytest.raises(ProgrammingError, match="set programmer backend"):
         create_backend(ProgrammerSettings(name="s", kind="stlink", target_device="stm32f401re"))
-    with pytest.raises(ProgrammingError, match="available: blhost, esptool, nrfutil, stm32cubeprogrammer"):
-        create_backend(ProgrammerSettings(name="s", kind="stlink", backend="openocd"))
+    with pytest.raises(ProgrammingError, match="available: blhost, esptool, nrfutil, openocd, stm32cubeprogrammer"):
+        create_backend(ProgrammerSettings(name="s", kind="stlink", backend="pyocd"))
 
 
 def test_backend_rejects_mismatched_probe_kind() -> None:

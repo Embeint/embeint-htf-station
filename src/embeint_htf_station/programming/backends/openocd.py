@@ -1,0 +1,138 @@
+"""OpenOCD backend for SEGGER J-Link and CMSIS-DAP probes.
+
+Source: OpenOCD user guide (Flash Commands, General Commands, Debug Adapter
+Configuration) and ``src/flash/startup.tcl``. The ``program`` helper always
+runs ``flash write_image erase``, so this backend never uses it. It issues
+explicit commands instead:
+
+* ``erase_mode: none``           -> ``flash write_image <file>`` (no erase)
+* ``erase_mode: touched_ranges`` -> ``flash write_image erase <file>``
+* ``erase_mode: all``            -> ``flash erase_sector <bank> 0 last`` for every bank, then write
+
+The probe is selected with ``adapter serial`` (required). The MCU is described
+by an OpenOCD target script given as ``target_config`` (e.g.
+``target/stm32f4x.cfg``), so any target with an OpenOCD flash driver can be
+used. Device recovery/unlock is target-specific in OpenOCD and not offered.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from embeint_htf_station.programming import image as images
+from embeint_htf_station.programming.backends.base import CliBackend
+from embeint_htf_station.programming.interface import (
+    Capabilities,
+    EraseMode,
+    Operation,
+    ProgramRequest,
+    ProgrammingError,
+)
+from embeint_htf_station.stages.base import StageLogger
+
+ADAPTER_CONFIGS = {"jlink": "interface/jlink.cfg", "cmsis-dap": "interface/cmsis-dap.cfg"}
+_IMAGE_TYPES = {".hex": "ihex", ".ihex": "ihex", ".bin": "bin", ".elf": "elf", ".s19": "s19", ".srec": "s19"}
+_ERASE_ALL_BANKS = "for {set i 0} {$i < [llength [flash list]]} {incr i} {flash erase_sector $i 0 last}"
+
+CAPABILITIES = Capabilities(
+    backend="openocd",
+    vendor="OpenOCD (multi-vendor)",
+    tool="openocd >= 0.12",
+    probe_kinds=frozenset(ADAPTER_CONFIGS),
+    operations=frozenset({
+        Operation.PROGRAM, Operation.ERASE, Operation.RESET, Operation.READ_MEMORY, Operation.VERIFY,
+    }),
+    program_erase_modes=frozenset(EraseMode),
+    standalone_erase_modes=frozenset({EraseMode.ALL}),
+    image_suffixes=frozenset(_IMAGE_TYPES),
+    families=("Targets with an OpenOCD target script and flash driver (target_config)",),
+    notes=(
+        "Never uses OpenOCD's program helper, which always erases.",
+        "touched_ranges lets the flash driver erase the sectors the image covers.",
+        "adapter serial is required; target_config names the OpenOCD target script.",
+    ),
+)
+
+
+def _tcl_path(path: Path) -> str:
+    text = str(path)
+    if any(char in text for char in "{}\\\n\r"):
+        raise ProgrammingError(f"path {text!r} cannot be passed to OpenOCD safely")
+    return "{" + text + "}"
+
+
+class OpenOcdBackend(CliBackend):
+    name = "openocd"
+    capabilities = CAPABILITIES
+    default_executable = "openocd"
+
+    def validate_settings(self) -> None:
+        if self.programmer is None:
+            raise ProgrammingError("backend openocd requires a named programmer")
+        normalized = self.programmer.kind.strip().lower().replace("_", "-")
+        if normalized != self.programmer.kind:
+            self.programmer = self.programmer.model_copy(update={"kind": normalized})
+        super().validate_settings()
+        if self.programmer.serial_number in (None, ""):
+            raise ProgrammingError("backend openocd requires the probe serial_number (adapter serial)")
+        if not self.programmer.target_config:
+            raise ProgrammingError("backend openocd requires target_config (e.g. target/stm32f4x.cfg)")
+        transport = (self.programmer.transport or "swd").lower()
+        if transport not in {"swd", "jtag"}:
+            raise ProgrammingError(f"backend openocd supports transport swd or jtag, not {transport}")
+
+    def _base(self) -> list[str]:
+        programmer = self.programmer
+        assert programmer is not None and programmer.target_config is not None
+        args = [
+            self.executable,
+            "-f", ADAPTER_CONFIGS[programmer.kind],
+            "-c", f"adapter serial {programmer.serial_number}",
+            "-c", f"transport select {(programmer.transport or 'swd').lower()}",
+        ]
+        if programmer.speed_khz is not None:
+            args.extend(("-c", f"adapter speed {programmer.speed_khz}"))
+        args.extend(("-f", programmer.target_config, "-c", "init"))
+        return args
+
+    def command(self, *tcl: str) -> tuple[str, ...]:
+        args = self._base()
+        for item in tcl:
+            args.extend(("-c", item))
+        args.extend(("-c", "shutdown"))
+        return tuple(args)
+
+    def _image_args(self, request: ProgramRequest) -> str:
+        kind = _IMAGE_TYPES[images.suffix(request.image)]
+        offset = f"0x{request.load_address:08X}" if request.load_address is not None else "0"
+        return f"{_tcl_path(request.image)} {offset} {kind}"
+
+    def program_command(self, request: ProgramRequest) -> tuple[str, ...]:
+        image = self._image_args(request)
+        steps = ["reset init"]
+        if request.erase is EraseMode.ALL:
+            steps.append(_ERASE_ALL_BANKS)
+        steps.append(f"flash write_image erase {image}" if request.erase is EraseMode.TOUCHED_RANGES
+                     else f"flash write_image {image}")
+        if request.verify:
+            steps.append(f"verify_image {image}")
+        steps.append("reset run" if request.reset_after else "reset halt")
+        return self.command(*steps)
+
+    async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
+        self._check_program_request(request)
+        await self._run(self.program_command(request), logger)
+
+    async def erase(self, mode: EraseMode, logger: StageLogger) -> None:
+        self._require_standalone_erase(mode)
+        await self._run(self.command("reset init", _ERASE_ALL_BANKS), logger)
+
+    async def reset(self, logger: StageLogger) -> None:
+        await super().reset(logger)
+        await self._run(self.command("reset run"), logger)
+
+    async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:
+        def command(path: Path) -> Sequence[str]:
+            return self.command("halt", f"dump_image {_tcl_path(path)} 0x{address:08X} {length}", "resume")
+
+        return await self._read_to_file(command, address, length, logger)

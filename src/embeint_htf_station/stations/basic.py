@@ -26,6 +26,7 @@ from embeint_htf_station.messaging.inbox import MessageInbox
 from embeint_htf_station.messaging.renewal import CertificateRenewer, CertificateRenewed, renewing_messages
 from embeint_htf_station.stages import StageFactory, default_stage_factories
 from embeint_htf_station.stages.hardware_id import HardwareIdStage
+from embeint_htf_station.stages.infuse_efuse import InfuseEfuseProvisioningStage
 from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningStage
 from embeint_htf_station.stages.id_pool import AllocateVariablesStage, CommitVariablesStage
 from embeint_htf_station.stages.http_request import HttpRequestStage
@@ -115,6 +116,9 @@ class BasicStation:
             "http_request": HttpRequestStage,
             "allocate_variables": lambda stage: AllocateVariablesStage(stage, self._settings),
             "infuse_provisioning": lambda stage: InfuseProvisioningStage(
+                stage, self._programmers, self._settings, None, backends,
+            ),
+            "infuse_efuse_provisioning": lambda stage: InfuseEfuseProvisioningStage(
                 stage, self._programmers, self._settings, None, backends,
             ),
             "simulated_programmer": lambda stage: SimulatedProgrammerStage(stage, self._programmers),

@@ -53,9 +53,15 @@ class HardwareIdStage:
             else:
                 backend = create_backend(programmer, self._command_runner, self._backends)
                 await logger.log("info", backend.describe())
-                target = _target_for(programmer, self._settings, backend)
-                await logger.log("info", _reading(programmer, target))
-                hardware_id = await _read_with_backend(backend, target, logger)
+                explicit = self._settings.hardware_id_address is not None
+                if not explicit and backend.capabilities.supports(Operation.READ_IDENTITY):
+                    # Factory identity (e.g. ESP32 factory MAC); no address map needed.
+                    await logger.log("info", f"reading factory identity through backend {backend.name}")
+                    hardware_id = await backend.read_identity(logger)
+                else:
+                    target = _target_for(programmer, self._settings, backend)
+                    await logger.log("info", _reading(programmer, target))
+                    hardware_id = await _read_with_backend(backend, target, logger)
             context.set_output(self._settings.name, "hardware_id", hardware_id)
             context.set_output(self._settings.name, "target_device", programmer.target_device or "")
             await logger.log("info", f"hardware ID: {hardware_id}")
