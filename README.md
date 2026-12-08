@@ -230,13 +230,16 @@ narrow the match, such as `build/steller-asset_tracker-*.hex`. The programmer
 receives the resolved file with its actual filename.
 
 Firmware programming uses read verification and an explicit `chip_erase_mode`.
-The default remains `ERASE_ALL`, which erases core flash and UICR, preserving
-existing station behaviour. For flashing **after provisioning**, set the stage's
-`chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE`. Only ranges touched by the
-image are then erased, preserving UICR when the image contains no UICR records.
+The default is `ERASE_NONE`: flashing does not request any internal flash or
+UICR erase. Erasing requires an explicit stage setting or a separate recover
+stage. Earlier versions relied on nrfutil's full-erase default; stations that
+need that behaviour must now set `chip_erase_mode: ERASE_ALL` explicitly.
+To erase only firmware-touched ranges, set
+`chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE`. This preserves UICR when
+the image contains no UICR records.
 An image containing UICR records can still overwrite that storage. Untouched
 application data also remains; recover before provisioning if a clean board is
-required. `ERASE_NONE` and `ERASE_CTRL_AP` are also accepted; unknown values fail
+required. `ERASE_CTRL_AP` is also accepted; unknown values fail
 configuration validation. This setting only applies to `firmware_flash` and
 does not change a separate recover stage.
 
