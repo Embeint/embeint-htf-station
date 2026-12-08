@@ -216,8 +216,8 @@ tool commands. Program, erase, recover/unlock, reset, memory readback (identity)
 and verify are separate operations: programming never implies an erase, and an
 erase never implies recovery.
 
-A programmer's `kind` identifies the probe or link (`jlink`, `stlink`,
-`serial`, `usb`). Its `backend` selects the vendor tool. No backend is inferred
+A programmer's `kind` identifies the probe or link (`jlink`, `cmsis-dap`,
+`stlink`, `serial`, `usb`). Its `backend` selects the vendor tool. No backend is inferred
 from a target name.
 
 | Backend (`backend:`) | Vendor tool | Probe `kind` | Initial supported targets |
@@ -226,33 +226,47 @@ from a target name.
 | `stm32cubeprogrammer` | `STM32_Programmer_CLI` (STM32CubeProgrammer ≥ 2.16) | `stlink` (SWD or JTAG) | Internal flash of STM32 Cortex-M MCUs supported by STM32CubeProgrammer. Not STM32MP, external loaders or the UART/USB bootloader interfaces |
 | `esptool` | `esptool` ≥ 5.0 | `serial` | ESP32, ESP32-S2, ESP32-S3, ESP32-C2, ESP32-C3, ESP32-C6, ESP32-H2 SPI flash through the ROM serial bootloader |
 | `blhost` | NXP SPSDK `blhost` | `serial` (UART ISP) or `usb` (USB-HID ISP) | Internal flash (memory ID 0) of LPC55S0x/S1x/S2x/S6x and MCX N94x/N54x through the ROM bootloader |
+| `openocd` | `openocd` ≥ 0.12 | `jlink` or `cmsis-dap` (SWD or JTAG) | Any target with an OpenOCD target script (`target_config`, e.g. `target/stm32f4x.cfg`) and flash driver |
 
 Capability and operation matrix ("✓" = implemented; "—" = rejected before any
 command runs):
 
-| Operation / erase | `nrfutil` | `stm32cubeprogrammer` | `esptool` | `blhost` |
-| --- | --- | --- | --- | --- |
-| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skiperase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only |
-| program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned |
-| program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` |
-| Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — |
-| verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare |
-| standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` |
-| recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — |
-| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` |
-| read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` |
-| image formats | `.hex`, `.zip` | `.hex`, `.bin`+`load_address`, `.elf`, `.srec`, `.s19` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address` |
-| target selection | `--serial-number` (optional, legacy) | `sn=` required | `--port` and `--chip` required | `-p port,baud` or `-u VID:PID` required |
+| Operation / erase | `nrfutil` | `stm32cubeprogrammer` | `esptool` | `blhost` | `openocd` |
+| --- | --- | --- | --- | --- | --- |
+| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skiperase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` (never the erasing `program` helper) |
+| program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned | ✓ `flash write_image erase` |
+| program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` | ✓ `flash erase_sector <bank> 0 last` for every bank |
+| Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — | — |
+| verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare | ✓ `verify_image` |
+| standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` | ✓ every bank |
+| recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — | — (target-specific in OpenOCD) |
+| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` |
+| read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` | ✓ `dump_image` |
+| factory identity (`hardware_id`, no address) | Nordic address table | — | ✓ factory MAC (`espefuse summary`) | — | — |
+| image formats | `.hex`, `.zip` | `.hex`, `.bin`+`load_address`, `.elf`, `.srec`, `.s19` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address`, `.elf`, `.s19` |
+| target selection | `--serial-number` (optional, legacy) | `sn=` required | `--port` and `--chip` required | `-p port,baud` or `-u VID:PID` required | `adapter serial` and `target_config` required |
 
 **Validation status.** The tests simulate command/response behaviour with
 injected runners; they never start a vendor tool or touch a probe. The
 `nrfutil` command shapes come from the existing Nordic stages. The STM32,
-esptool and blhost command lines follow the vendors' primary documentation
-(ST UM2237 Rev 31, the esptool 5.x docs and the SPSDK blhost docs). They have
+esptool, espefuse, blhost and OpenOCD command lines follow primary
+documentation (ST UM2237 Rev 31, the esptool/espefuse 5.x docs, the SPSDK
+blhost docs, the OpenOCD user guide and `startup.tcl`). The espefuse summary
+JSON and burn commands were also run against espefuse 5.1 in its `--virt`
+virtual-chip mode. They have
 **not** been validated on hardware in this repository. Run a bench check on
-each MCU family before production use. In particular, confirm that STM32
-`--skiperase` is supported by the installed CubeProgrammer and that its
-pre-download sector erase only touches the image's sectors.
+each MCU family before production use. In particular:
+
+- STM32: confirm that the installed CubeProgrammer accepts `--skiperase` and
+  exits with an error on unknown options. UM2237 spells it both `--skiperase`
+  and `--skipErase`. Also confirm that its pre-download sector erase only
+  touches the image's sectors.
+- nRF53/nRF91: confirm that `ERASE_RANGES_TOUCHED_BY_FIRMWARE` never escalates
+  to a full erase when an image contains UICR records. The automatic
+  provisioned-range protection already rejects such images after provisioning.
+- ESP32: burn the Infuse ID on a sacrificial board of each chip type before
+  production, and confirm the firmware reads it back.
+- OpenOCD: confirm the target script's flash driver and bank layout.
 
 ### Erase policy across backends
 
@@ -275,10 +289,22 @@ runs, the stage rejects:
 - a `touched_ranges` erase whose sector-rounded ranges overlap a protected range
 
 esptool uses 4 KiB sectors. blhost queries the sector size (`get-property 5`)
-unless `flash_sector_size` is set. nrfutil and STM32CubeProgrammer choose pages
-themselves, so set the programmer's `flash_sector_size` to enable this check
-there. Protected-region checks need Intel HEX or `.bin` images. The station
-knows no universal register map: addresses come from product configuration.
+unless `flash_sector_size` is set. nrfutil, STM32CubeProgrammer and OpenOCD
+choose erase pages themselves. Unless the programmer sets `flash_sector_size`,
+the check assumes a conservative 256 KiB erase unit, which is at least the
+largest sector of the supported families. On parts with mixed sector sizes
+(for example STM32F4/F7), set `flash_sector_size` to the **largest** sector near
+the image, never a smaller one. Protected-region checks need Intel HEX or `.bin`
+images. The station knows no universal register map: addresses come from
+product configuration.
+
+Ranges written by `infuse_provisioning` are protected automatically for the
+rest of the run. A later release `firmware_flash` that would write them, or
+range-erase the page holding them, fails before any command runs, as do
+`mcu_erase` and `mcu_recover`. `mcu_erase` and `mcu_recover` also refuse to run
+when the stage configures `protected_regions`, rather than ignoring them. Across
+separate runs (for example rework), configure `protected_regions` on the
+release stage.
 
 ### Programming stage kinds
 
@@ -289,8 +315,9 @@ knows no universal register map: addresses come from product configuration.
 | `mcu_recover` | Vendor recovery/unlock (Nordic recover, STM32 RDP regression) |
 | `mcu_reset` | Reset the target |
 | `nrfutil_device_recover`, `nrfutil_reset` | Nordic-only compatibility kinds. They reject other backends |
-| `hardware_id` | Nordic targets read through JLinkExe as before. Other backends read `hardware_id_address`/`hardware_id_words` through the backend |
-| `infuse_provisioning` | Programs the generated UICR/identity hex through the backend, with the same no-erase default and explicit erase settings |
+| `hardware_id` | J-Link probes read through JLinkExe as before. ESP32 (`esptool`) without an address reads the factory MAC. Otherwise reads `hardware_id_address`/`hardware_id_words` through the backend |
+| `infuse_provisioning` | Programs the generated UICR/identity hex through the backend, with the same no-erase default and explicit erase settings. It protects the written ranges for the rest of the run |
+| `infuse_efuse_provisioning` | ESP32: burns the Infuse ID permanently into eFuse. Requires `efuse_burn: true`. See below |
 
 ```yaml
 programmers:
@@ -337,10 +364,49 @@ stages:
 
 All new keys also accept camelCase (`eraseMode`, `loadAddress`,
 `protectedRegions`, `resetAfter`, `baudRate`, `usbId`, `speedKhz`,
-`connectUnderReset`, `timeoutSeconds`, `flashSectorSize`). Programmer hardware
+`connectUnderReset`, `timeoutSeconds`, `flashSectorSize`, `targetConfig`,
+`efuseBurn`). Programmer hardware
 details remain in the station's local YAML. Server-managed runtime plans only
 carry stage fields, which the HTF server stores without interpreting.
 `samples/multi-vendor-programming/config.yaml` is a complete example.
+
+### ESP32 permanent Infuse ID (eFuse)
+
+ESP32 boards keep the Infuse ID in one-time-programmable eFuse, so no flash
+erase or release image can replace it. The hardware ID is the chip's factory
+MAC (12 lowercase hex digits). The HTF server returns the same Infuse ID
+whenever the same hardware ID asks again.
+
+```yaml
+      - name: ESP32 read factory MAC
+        kind: hardware_id               # programmer backend: esptool
+      - name: ESP32 burn Infuse ID
+        kind: infuse_efuse_provisioning
+        efuse_burn: true                # required: burning eFuse is irreversible
+        locks: [infuse_api]             # provisioning_source: infuse_api (default) or id_pool
+```
+
+The stage first reads the factory MAC and the user eFuse block, without
+writing. It refuses to continue if the MAC differs from the run's
+`hardware_id`. It then obtains the Infuse ID:
+
+- same ID already burned → passes without burning (safe rework)
+- a different ID burned → fails; eFuse is never rewritten
+- blank → burns once, reads back and verifies
+
+**Storage contract** (Infuse firmware must read the same location; upstream
+infuse-sdk does not provide an Espressif reader yet). The ID is a
+little-endian `uint64`, as in the Nordic UICR and STM32 OTP layouts. Blank
+eFuse reads as `0`, so firmware must treat `0` as unprovisioned.
+
+| Chip | eFuse block | Byte offset | Constraint |
+| --- | --- | --- | --- |
+| ESP32-S2, ESP32-S3, ESP32-C3, ESP32-C6, ESP32-H2 | `BLOCK_USR_DATA` (BLOCK3) | 0–7 | RS-coded: the block can be burned once. The whole block must be blank, so a custom MAC cannot be added to it later |
+| ESP32 (classic) | `BLOCK3` | 24–31 | `CODING_SCHEME` must be `NONE`. Custom MAC, ADC calibration, secure version and MAC version are untouched |
+| ESP32-C2 | — | — | Unsupported: its user eFuse is too small |
+
+Offsets follow ESP-IDF `components/efuse/<chip>/esp_efuse_table.csv`. The
+station never write-protects or read-protects the block.
 
 ### Compatibility
 
@@ -366,7 +432,9 @@ timeout and erase/protected-region checks. Then register it with
 `programming.register_backend("name", factory)` or pass
 `BasicStation(..., programming_backends={"name": factory})`. Programmers select
 it with `backend: name`. Other NXP tools (LinkServer, pyOCD), additional
-families and other vendors fit this way, without changing stages.
+families and other vendors fit this way, without changing stages. Many of them
+are already reachable through the `openocd` backend with a J-Link or CMSIS-DAP
+probe and the target's OpenOCD script.
 
 ### Firmware filenames
 
