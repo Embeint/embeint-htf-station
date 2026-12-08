@@ -65,6 +65,7 @@ src/embeint_htf_station/
 ├── cli.py                    # Click entry points
 ├── config.py                 # Pydantic settings
 ├── messaging/                # MQTT client and batched logs
+├── programming/              # Common MCU programming interface and vendor backends
 ├── stages/                   # Reusable stage implementations
 ├── stations/                 # Station runtimes
 └── contracts/                # Generated from protocol/asyncapi.yaml
@@ -208,19 +209,164 @@ After installing the credentials and setting station environment variables, run
 
 ## Firmware programming by MCU family
 
-The built-in `firmware_flash` stage is a **Nordic nRF** backend: it invokes
-`nrfutil device program`. The `nrfutil_device_recover` and `nrfutil_reset`
-stages also use Nordic nrfutil. A programmer with `kind: jlink` identifies the
-probe; it does not make these stages generic J-Link flashers for every MCU.
+Programming stages use a common backend interface
+(`embeint_htf_station.programming`). Stages resolve the programmer, firmware
+archive and erase policy. A **backend** turns one explicit operation into vendor
+tool commands. Program, erase, recover/unlock, reset, memory readback (identity)
+and verify are separate operations: programming never implies an erase, and an
+erase never implies recovery.
 
-| Target family | Programming support | Erase configuration |
-| --- | --- | --- |
-| Nordic nRF | Built-in `firmware_flash` through nrfutil | `chip_erase_mode`, described below; defaults to no erase |
-| STM32 | Requires a custom stage factory using an STM32-capable programming backend | Define the erase policy in that backend; Nordic `chip_erase_mode` does not configure it |
+A programmer's `kind` identifies the probe or link (`jlink`, `stlink`,
+`serial`, `usb`). Its `backend` selects the vendor tool. No backend is inferred
+from a target name.
 
-There is currently no built-in STM32 flash/recover stage. Changing
-`target_device` to an STM32 part does not select an STM32 backend. Register a
-separate custom stage kind for it, as with other station-specific stages.
+| Backend (`backend:`) | Vendor tool | Probe `kind` | Initial supported targets |
+| --- | --- | --- | --- |
+| `nrfutil` | `nrfutil device` | `jlink` | Nordic nRF52, nRF53, nRF54L, nRF91 |
+| `stm32cubeprogrammer` | `STM32_Programmer_CLI` (STM32CubeProgrammer ≥ 2.16) | `stlink` (SWD or JTAG) | Internal flash of STM32 Cortex-M MCUs supported by STM32CubeProgrammer. Not STM32MP, external loaders or the UART/USB bootloader interfaces |
+| `esptool` | `esptool` ≥ 5.0 | `serial` | ESP32, ESP32-S2, ESP32-S3, ESP32-C2, ESP32-C3, ESP32-C6, ESP32-H2 SPI flash through the ROM serial bootloader |
+| `blhost` | NXP SPSDK `blhost` | `serial` (UART ISP) or `usb` (USB-HID ISP) | Internal flash (memory ID 0) of LPC55S0x/S1x/S2x/S6x and MCX N94x/N54x through the ROM bootloader |
+
+Capability and operation matrix ("✓" = implemented; "—" = rejected before any
+command runs):
+
+| Operation / erase | `nrfutil` | `stm32cubeprogrammer` | `esptool` | `blhost` |
+| --- | --- | --- | --- | --- |
+| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skiperase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only |
+| program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned |
+| program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` |
+| Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — |
+| verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare |
+| standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` |
+| recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — |
+| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` |
+| read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` |
+| image formats | `.hex`, `.zip` | `.hex`, `.bin`+`load_address`, `.elf`, `.srec`, `.s19` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address` |
+| target selection | `--serial-number` (optional, legacy) | `sn=` required | `--port` and `--chip` required | `-p port,baud` or `-u VID:PID` required |
+
+**Validation status.** The tests simulate command/response behaviour with
+injected runners; they never start a vendor tool or touch a probe. The
+`nrfutil` command shapes come from the existing Nordic stages. The STM32,
+esptool and blhost command lines follow the vendors' primary documentation
+(ST UM2237 Rev 31, the esptool 5.x docs and the SPSDK blhost docs). They have
+**not** been validated on hardware in this repository. Run a bench check on
+each MCU family before production use. In particular, confirm that STM32
+`--skiperase` is supported by the installed CubeProgrammer and that its
+pre-download sector erase only touches the image's sectors.
+
+### Erase policy across backends
+
+`erase_mode` is `none` (default), `touched_ranges` or `all`. Every erase must be
+requested explicitly, including the automatic sector erase some tools perform.
+If a tool cannot program without erasing (esptool), `erase_mode: none` fails
+before any command runs, and the error names the erase mode to set. A Nordic
+`chip_erase_mode` other than `ERASE_NONE` on a non-Nordic backend is rejected
+with the same guidance. On Nordic stages, `chip_erase_mode` remains supported.
+If both are set, they must agree (`ERASE_RANGES_TOUCHED_BY_FIRMWARE` =
+`touched_ranges`, `ERASE_ALL` = `all`). `verify` defaults to `true`, and
+`reset_after` defaults to `false`.
+
+`protected_regions` lists address ranges a programming stage must neither write
+nor erase, for example a product's provisioned identity record. Before any tool
+runs, the stage rejects:
+
+- images that write a protected range
+- `erase_mode: all` or `ERASE_CTRL_AP`
+- a `touched_ranges` erase whose sector-rounded ranges overlap a protected range
+
+esptool uses 4 KiB sectors. blhost queries the sector size (`get-property 5`)
+unless `flash_sector_size` is set. nrfutil and STM32CubeProgrammer choose pages
+themselves, so set the programmer's `flash_sector_size` to enable this check
+there. Protected-region checks need Intel HEX or `.bin` images. The station
+knows no universal register map: addresses come from product configuration.
+
+### Programming stage kinds
+
+| Stage kind | Operation |
+| --- | --- |
+| `firmware_flash` | Resolve the firmware archive file and program it through the programmer's backend |
+| `mcu_erase` | Standalone erase. Requires `erase_mode: all` |
+| `mcu_recover` | Vendor recovery/unlock (Nordic recover, STM32 RDP regression) |
+| `mcu_reset` | Reset the target |
+| `nrfutil_device_recover`, `nrfutil_reset` | Nordic-only compatibility kinds. They reject other backends |
+| `hardware_id` | Nordic targets read through JLinkExe as before. Other backends read `hardware_id_address`/`hardware_id_words` through the backend |
+| `infuse_provisioning` | Programs the generated UICR/identity hex through the backend, with the same no-erase default and explicit erase settings |
+
+```yaml
+programmers:
+  - name: st_left
+    kind: stlink
+    backend: stm32cubeprogrammer
+    serial_number: 066DFF555654725187123456   # ST-LINK serial, required
+    target_device: stm32l476rg
+    speed_khz: 4000                            # optional
+    connect_under_reset: true                  # optional, mode=UR
+  - name: esp_right
+    kind: serial
+    backend: esptool
+    port: /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_AA:BB-if00
+    target_device: esp32s3
+    baud_rate: 921600
+  - name: nxp_isp
+    kind: usb                                  # or serial with port/baud_rate
+    backend: blhost
+    usb_id: "0x1fc9:0x0021"
+    target_device: lpc55s69
+    timeout_seconds: 300                       # per tool invocation, default 600
+
+stages:
+  - name: Flash STM32 application (no erase)
+    kind: firmware_flash
+    programmer: st_left
+    firmware_id: your-firmware-id
+    path: app.bin
+    load_address: 0x08000000                   # required for .bin
+  - name: Flash ESP32 application
+    kind: firmware_flash
+    programmer: esp_right
+    firmware_id: your-firmware-id
+    path: merged.hex
+    erase_mode: touched_ranges                 # required: esptool always erases written sectors
+    protected_regions:
+      - { name: nvs, address: 0x9000, size: 0x6000 }
+  - name: Erase NXP flash
+    kind: mcu_erase
+    programmer: nxp_isp
+    erase_mode: all
+```
+
+All new keys also accept camelCase (`eraseMode`, `loadAddress`,
+`protectedRegions`, `resetAfter`, `baudRate`, `usbId`, `speedKhz`,
+`connectUnderReset`, `timeoutSeconds`, `flashSectorSize`). Programmer hardware
+details remain in the station's local YAML. Server-managed runtime plans only
+carry stage fields, which the HTF server stores without interpreting.
+`samples/multi-vendor-programming/config.yaml` is a complete example.
+
+### Compatibility
+
+- Existing `firmware_flash`, `nrfutil_device_recover`, `nrfutil_reset`,
+  `hardware_id` and `infuse_provisioning` configurations keep working. A
+  programmer with `kind: jlink` and no `backend`, or a stage without a
+  programmer, still uses nrfutil. A `kind: jlink` programmer whose
+  `target_device` names an STM32, ESP32, LPC/MCX or i.MX RT part is now rejected
+  instead of running nrfutil against it. Set `backend` explicitly.
+- **Intentional behaviour change:** programming defaults to no erase for every
+  backend and stage, including `infuse_provisioning`. Earlier versions inherited
+  nrfutil's implicit `ERASE_ALL`. Stations that relied on it must set
+  `erase_mode: all` (or `chip_erase_mode: ERASE_ALL`) explicitly. There is no
+  compatibility switch that restores an implicit erase.
+- Every tool invocation now has a timeout (`timeout_seconds`, default 600 s).
+  Timeout or stage cancellation terminates the tool's process group.
+
+### Adding a backend
+
+Implement the `ProgrammingBackend` protocol and declare its `Capabilities`.
+Subclassing `programming.backends.base.CliBackend` gives you the runner,
+timeout and erase/protected-region checks. Then register it with
+`programming.register_backend("name", factory)` or pass
+`BasicStation(..., programming_backends={"name": factory})`. Programmers select
+it with `backend: name`. Other NXP tools (LinkServer, pyOCD), additional
+families and other vendors fit this way, without changing stages.
 
 ### Firmware filenames
 
@@ -244,8 +390,9 @@ receives the resolved file with its actual filename.
 
 ### Nordic nRF erase policy
 
-The built-in Nordic `firmware_flash` and `infuse_provisioning` stages both use
-read verification and an explicit nrfutil `chip_erase_mode`. UICR below refers
+With the `nrfutil` backend, `firmware_flash` and `infuse_provisioning` both use
+read verification and an explicit nrfutil `chip_erase_mode` (or the equivalent
+generic `erase_mode`). UICR below refers
 to Nordic's user information configuration registers; these settings do not describe STM32
 programming or erase behaviour.
 
