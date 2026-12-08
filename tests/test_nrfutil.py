@@ -73,7 +73,7 @@ async def test_firmware_flash_uses_resolved_file_and_injected_runner() -> None:
 
     assert result.outcome == "passed"
     assert commands == [("nrfutil", "device", "program", "--firmware", "/cache/app.hex",
-                         "--options", "chip_erase_mode=ERASE_ALL,verify=VERIFY_READ")]
+                         "--options", "chip_erase_mode=ERASE_NONE,verify=VERIFY_READ")]
 
 
 @pytest.mark.parametrize("mode", ["ERASE_ALL", "ERASE_CTRL_AP", "ERASE_NONE", "ERASE_RANGES_TOUCHED_BY_FIRMWARE"])
