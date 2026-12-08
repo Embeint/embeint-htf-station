@@ -21,6 +21,7 @@ stages:
     programmer: jlink_1
   - name: Flash Validation Firmware
     kind: firmware_flash
+    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
     programmer: jlink_1
     firmware_id: 9a720fc7-1ce5-414d-ab99-b7b4fecea319
     firmware_version: latest
@@ -49,6 +50,7 @@ stages:
         endian: LSB
   - name: Flash Release Firmware
     kind: firmware_flash
+    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
     programmer: jlink_1
     firmware_id: fb7558d3-66c9-452a-bae9-7356395d6cbd
     firmware_version: latest

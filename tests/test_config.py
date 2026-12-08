@@ -34,6 +34,18 @@ def test_flash_erase_mode_defaults_to_no_erase_and_rejects_unknown_modes() -> No
             parse_stage_settings({"stages": [{"name": "Release", "chip_erase_mode": invalid}]})
 
 
+@pytest.mark.parametrize("sample", ["basic-programming", "basic-validation", "one-programmer-testjig", "two-programmer-infuse-jig"])
+def test_programming_samples_explicitly_select_range_erase(sample: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTF_ORG_ID", "org-1")
+    monkeypatch.setenv("HTF_STATION_ID", "station-1")
+    settings = load_settings_from_yaml(Path(__file__).parents[1] / "samples" / sample / "config.yaml")
+    stages = [stage for plan in settings.plans for stage in plan.stages]
+    flashes = [stage for stage in stages if stage.kind == "firmware_flash"]
+    assert flashes
+    assert all(stage.chip_erase_mode == "ERASE_RANGES_TOUCHED_BY_FIRMWARE" for stage in flashes)
+    assert all(stage.chip_erase_mode == "ERASE_NONE" for stage in stages if stage.kind == "infuse_provisioning")
+
+
 def test_two_programmer_infuse_jig_sample_is_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTF_ORG_ID", "org-1")
     monkeypatch.setenv("HTF_STATION_ID", "station-1")
