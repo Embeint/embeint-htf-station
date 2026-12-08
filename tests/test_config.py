@@ -24,8 +24,11 @@ def test_flash_erase_mode_survives_yaml_parsing_and_serialization(key: str) -> N
     assert StageSettings.model_validate_json(stage.model_dump_json()).chip_erase_mode == stage.chip_erase_mode
 
 
-def test_flash_erase_mode_defaults_to_existing_full_erase_and_rejects_unknown_modes() -> None:
-    assert parse_stage_settings({"stages": [{"name": "Release"}]})[0].chip_erase_mode == "ERASE_ALL"
+def test_flash_erase_mode_defaults_to_no_erase_and_rejects_unknown_modes() -> None:
+    assert StageSettings(name="Release").chip_erase_mode == "ERASE_NONE"
+    stage = parse_stage_settings({"stages": [{"name": "Release"}]})[0]
+    assert stage.chip_erase_mode == "ERASE_NONE"
+    assert StageSettings.model_validate_json(stage.model_dump_json()).chip_erase_mode == "ERASE_NONE"
     for invalid in ("erase_all", "INVALID", "ERASE_NONE,verify=VERIFY_NONE", None):
         with pytest.raises(ConfigError, match="chip_erase_mode"):
             parse_stage_settings({"stages": [{"name": "Release", "chip_erase_mode": invalid}]})
