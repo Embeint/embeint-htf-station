@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,13 +14,10 @@ from embeint_htf_station.config import ProgrammerSettings, Settings, StageSettin
 from embeint_htf_station.http_client import open_no_redirect as urlopen
 from embeint_htf_station.stages.id_pool import IdPoolError, allocate_variables, store_reservation
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageOutputValue, StageResult
-from embeint_htf_station.stages.nrfutil import (
-    NrfutilError,
-    _describe_programmer,
-    _nrfutil_program_command,
-    _resolve_programmer,
-    _run_command,
-)
+from embeint_htf_station.programming.interface import ProgrammingError
+from embeint_htf_station.programming.registry import BackendFactory, create_backend
+from embeint_htf_station.programming.runner import CommandRunner
+from embeint_htf_station.stages.programming import preflight_program, program_request, resolve_programmer
 from embeint_htf_station.targets import supported_target_devices, target_device_settings
 
 
@@ -43,26 +40,31 @@ class InfuseProvisioningStage:
         settings: StageSettings,
         programmers: Mapping[str, ProgrammerSettings],
         station_settings: Settings,
-        run_command: Callable[[Sequence[str], StageLogger], Awaitable[None]] = _run_command,
+        run_command: CommandRunner | None = None,
+        backends: Mapping[str, BackendFactory] | None = None,
     ) -> None:
         self._settings = settings
         self._programmers = programmers
         self._station_settings = station_settings
         self._run_command = run_command
+        self._backends = backends
 
     async def run(self, logger: StageLogger, context: StageContext) -> StageResult:
         started_at = datetime.now(UTC)
         await logger.log("info", "stage started")
 
         try:
-            programmer = _resolve_programmer(self._settings, self._programmers)
+            programmer = resolve_programmer(self._settings, self._programmers)
+            backend = create_backend(programmer, self._run_command, self._backends)
+            # Reject an invalid erase policy before reserving IDs or calling Infuse.
+            preflight_program(self._settings, backend)
             dut_id = context.dut_id
             requested_keys = _requested_provisioning_keys(self._settings)
             hardware_id_value = context.get_output_value("hardware_id")
             if requested_keys and self._settings.provisioning_source == "infuse_api" and (hardware_id_value is None or not str(hardware_id_value).strip()):
                 raise InfuseProvisioningError("infuse_provisioning requires a prior hardware_id stage")
             hardware_id = str(hardware_id_value)
-            await logger.log("info", _describe_programmer(programmer))
+            await logger.log("info", backend.describe())
             if self._settings.board_pool:
                 await logger.log("info", f"using board pool {self._settings.board_pool}")
 
@@ -88,13 +90,11 @@ class InfuseProvisioningStage:
                     f"prepared UICR {write.name}: address=0x{write.address:08X}, width={write.width_bits}, value=0x{write.value:X}",
                 )
 
-            await self._run_command(
-                _nrfutil_program_command(hex_path, self._settings, programmer),
-                logger,
-            )
+            # Same explicit erase policy as firmware_flash: no erase unless requested.
+            await backend.program(program_request(self._settings, hex_path, backend), logger)
             outcome = "passed"
             await logger.log("info", "stage passed")
-        except (InfuseProvisioningError, IdPoolError, NrfutilError, OSError) as exc:
+        except (InfuseProvisioningError, IdPoolError, ProgrammingError, OSError) as exc:
             outcome = "failed"
             await logger.log("error", str(exc))
 

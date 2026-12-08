@@ -30,7 +30,15 @@ from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningSta
 from embeint_htf_station.stages.id_pool import AllocateVariablesStage, CommitVariablesStage
 from embeint_htf_station.stages.http_request import HttpRequestStage
 from embeint_htf_station.stages.infuse_validation import InfuseValidationHook, InfuseValidationStage
-from embeint_htf_station.stages.nrfutil import FirmwareFlashStage, NrfutilDeviceRecoverStage, NrfutilDeviceResetStage
+from embeint_htf_station.programming.registry import BackendFactory
+from embeint_htf_station.stages.programming import (
+    FirmwareFlashStage,
+    McuEraseStage,
+    McuRecoverStage,
+    McuResetStage,
+    NrfutilDeviceRecoverStage,
+    NrfutilDeviceResetStage,
+)
 from embeint_htf_station.stages.simulated_programmer import SimulatedProgrammerStage
 from embeint_htf_station.stations.scheduler import (
     ActiveRun as _ActiveRun,
@@ -70,8 +78,10 @@ class BasicStation:
         settings: Settings,
         stage_factories: Mapping[str, StageFactory] | None = None,
         infuse_validation_hooks: Sequence[InfuseValidationHook] = (),
+        programming_backends: Mapping[str, BackendFactory] | None = None,
     ) -> None:
         self._settings = settings
+        backends = dict(programming_backends or {})
         self._certificate_renewer = CertificateRenewer(settings)
         self._command_inbox = MessageInbox()
         self._stages = list(settings.stages)
@@ -89,17 +99,24 @@ class BasicStation:
         self._report_outbox = ReportOutbox(settings)
         self._stage_factories = default_stage_factories()
         self._stage_factories.update({
-            "nrfutil_device_recover": lambda stage: NrfutilDeviceRecoverStage(stage, self._programmers),
-            "nrfutil_reset": lambda stage: NrfutilDeviceResetStage(stage, self._programmers),
-            "firmware_flash": lambda stage: FirmwareFlashStage(stage, self._programmers, self._firmware_cache),
-            "hardware_id": lambda stage: HardwareIdStage(stage, self._programmers),
+            "nrfutil_device_recover": lambda stage: NrfutilDeviceRecoverStage(stage, self._programmers, None, backends),
+            "nrfutil_reset": lambda stage: NrfutilDeviceResetStage(stage, self._programmers, None, backends),
+            "firmware_flash": lambda stage: FirmwareFlashStage(
+                stage, self._programmers, self._firmware_cache, None, backends,
+            ),
+            "mcu_erase": lambda stage: McuEraseStage(stage, self._programmers, None, backends),
+            "mcu_recover": lambda stage: McuRecoverStage(stage, self._programmers, None, backends),
+            "mcu_reset": lambda stage: McuResetStage(stage, self._programmers, None, backends),
+            "hardware_id": lambda stage: HardwareIdStage(stage, self._programmers, None, backends),
             "infuse_validation": lambda stage: InfuseValidationStage(stage, self._programmers, infuse_validation_hooks),
             "infuse_validation_rtt": lambda stage: InfuseValidationStage(stage, self._programmers, infuse_validation_hooks),
             "reserve_variables": lambda stage: AllocateVariablesStage(stage, self._settings),
             "commit_variables": lambda stage: CommitVariablesStage(stage, self._settings),
             "http_request": HttpRequestStage,
             "allocate_variables": lambda stage: AllocateVariablesStage(stage, self._settings),
-            "infuse_provisioning": lambda stage: InfuseProvisioningStage(stage, self._programmers, self._settings),
+            "infuse_provisioning": lambda stage: InfuseProvisioningStage(
+                stage, self._programmers, self._settings, None, backends,
+            ),
             "simulated_programmer": lambda stage: SimulatedProgrammerStage(stage, self._programmers),
         })
         if stage_factories:

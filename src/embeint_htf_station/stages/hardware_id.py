@@ -9,7 +9,10 @@ from pathlib import Path
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
-from embeint_htf_station.stages.nrfutil import NrfutilError, _describe_programmer, _resolve_programmer
+from embeint_htf_station.programming.interface import Operation, ProgrammingBackend, ProgrammingError
+from embeint_htf_station.programming.registry import BackendFactory, backend_name, create_backend
+from embeint_htf_station.programming.runner import CommandRunner
+from embeint_htf_station.stages.programming import resolve_programmer
 from embeint_htf_station.targets import HardwareIdTarget, target_device_settings
 
 
@@ -20,32 +23,45 @@ _MEM32_RE = re.compile(r"(?P<address>[0-9A-Fa-f]{8})\s*=\s*(?P<values>(?:[0-9A-F
 
 
 class HardwareIdStage:
-    def __init__(self, settings: StageSettings, programmers: Mapping[str, ProgrammerSettings]) -> None:
+    def __init__(
+        self,
+        settings: StageSettings,
+        programmers: Mapping[str, ProgrammerSettings],
+        command_runner: CommandRunner | None = None,
+        backends: Mapping[str, BackendFactory] | None = None,
+    ) -> None:
         self._settings = settings
         self._programmers = programmers
+        self._command_runner = command_runner
+        self._backends = backends
 
     async def run(self, logger: StageLogger, context: StageContext) -> StageResult:
         started_at = datetime.now(UTC)
         await logger.log("info", "stage started")
 
         try:
-            programmer = _resolve_programmer(self._settings, self._programmers)
+            programmer = resolve_programmer(self._settings, self._programmers)
             if programmer is None:
                 raise HardwareIdError("hardware_id stage requires a named programmer")
-            await logger.log("info", _describe_programmer(programmer))
-
-            target = _target_for(programmer, self._settings)
-            await logger.log(
-                "info",
-                f"reading hardware ID from target={programmer.target_device}, address=0x{target.address:08X}, words={target.words}",
-            )
-            hardware_id = await _read_hardware_id(programmer, target, logger)
+            if _uses_jlink_reader(programmer):
+                # J-Link probes keep the JLinkExe mem32 reader, as before. It is
+                # probe-generic, so it does not go through the nrfutil backend.
+                await logger.log("info", _describe_jlink(programmer))
+                target = _target_for(programmer, self._settings)
+                await logger.log("info", _reading(programmer, target))
+                hardware_id = await _read_hardware_id(programmer, target, logger)
+            else:
+                backend = create_backend(programmer, self._command_runner, self._backends)
+                await logger.log("info", backend.describe())
+                target = _target_for(programmer, self._settings, backend)
+                await logger.log("info", _reading(programmer, target))
+                hardware_id = await _read_with_backend(backend, target, logger)
             context.set_output(self._settings.name, "hardware_id", hardware_id)
             context.set_output(self._settings.name, "target_device", programmer.target_device or "")
             await logger.log("info", f"hardware ID: {hardware_id}")
             outcome = "passed"
             await logger.log("info", "stage passed")
-        except (HardwareIdError, NrfutilError, OSError) as exc:
+        except (HardwareIdError, ProgrammingError, OSError) as exc:
             outcome = "failed"
             await logger.log("error", str(exc))
 
@@ -57,11 +73,21 @@ class HardwareIdStage:
         )
 
 
-def _target_for(programmer: ProgrammerSettings, settings: StageSettings) -> HardwareIdTarget:
+def _target_for(
+    programmer: ProgrammerSettings, settings: StageSettings, backend: ProgrammingBackend | None = None,
+) -> HardwareIdTarget:
     address = _optional_int(settings.hardware_id_address)
     words = settings.hardware_id_words
+    if words is not None and not 1 <= words <= 64:
+        raise HardwareIdError("hardware_id_words must be between 1 and 64")
     if address is not None and words is not None:
         return HardwareIdTarget(address=address, words=words)
+    if backend is not None and backend.name != "nrfutil":
+        # The built-in address table describes Nordic devices only; other
+        # vendors' identity locations are product/family specific.
+        raise HardwareIdError(
+            f"hardware_id with backend {backend.name} requires hardware_id_address and hardware_id_words",
+        )
 
     target = target_device_settings(programmer.target_device)
     if target is None or target.hardware_id is None:
@@ -95,6 +121,32 @@ async def _read_hardware_id(programmer: ProgrammerSettings, target: HardwareIdTa
     if process.returncode != 0:
         raise HardwareIdError(f"JLinkExe exited with status {process.returncode}")
     return _parse_mem32_hardware_id(output, target.words)
+
+
+def _uses_jlink_reader(programmer: ProgrammerSettings) -> bool:
+    return programmer.kind.strip().lower() == "jlink" and backend_name(programmer) == "nrfutil"
+
+
+def _describe_jlink(programmer: ProgrammerSettings) -> str:
+    parts = [f"using programmer {programmer.name}", f"kind={programmer.kind}"]
+    if programmer.serial_number is not None:
+        parts.append(f"serial={programmer.serial_number}")
+    if programmer.target_device:
+        parts.append(f"target={programmer.target_device}")
+    return ", ".join(parts)
+
+
+def _reading(programmer: ProgrammerSettings, target: HardwareIdTarget) -> str:
+    return (f"reading hardware ID from target={programmer.target_device}, "
+            f"address=0x{target.address:08X}, words={target.words}")
+
+
+async def _read_with_backend(backend: ProgrammingBackend, target: HardwareIdTarget, logger: StageLogger) -> str:
+    if not backend.capabilities.supports(Operation.READ_MEMORY):
+        raise HardwareIdError(f"backend {backend.name} cannot read memory for hardware_id")
+    data = await backend.read_memory(target.address, target.words * 4, logger)
+    # Same composition as the JLinkExe path: little-endian 32-bit words, word 0 least significant.
+    return f"{int.from_bytes(data, 'little'):0{target.words * 8}x}"
 
 
 def _write_jlink_script(target: HardwareIdTarget) -> Path:
