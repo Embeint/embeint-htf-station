@@ -118,7 +118,10 @@ class FirmwareFlashStage:
                 from embeint_htf_station.stages.nordic_boot_image import require_nrf91_boot_image
                 require_nrf91_boot_image(firmware_path)
             await self._command_runner(
-                _nrfutil_device_command(("program", "--firmware", str(firmware_path)), programmer),
+                _nrfutil_device_command((
+                    "program", "--firmware", str(firmware_path),
+                    "--options", "chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,verify=VERIFY_READ",
+                ), programmer),
                 logger,
             )
             outcome = "passed"

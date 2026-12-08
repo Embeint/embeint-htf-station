@@ -229,6 +229,13 @@ Files may be nested inside the archive. Include a subdirectory in `path` to
 narrow the match, such as `build/steller-asset_tracker-*.hex`. The programmer
 receives the resolved file with its actual filename.
 
+Firmware programming explicitly uses
+`chip_erase_mode=ERASE_RANGES_TOUCHED_BY_FIRMWARE,verify=VERIFY_READ`.
+Only ranges touched by the image are erased, preserving UICR provisioning when
+the image contains no UICR records. An image containing UICR records can still
+overwrite that storage. Use a separate `recover` stage when a full erase is
+required; programming no longer relies on nrfutil's default full-chip erase.
+
 ## Project ID pools
 
 Project variables use uploaded CSV pools. Configure `HTF_API_KEY` and
