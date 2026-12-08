@@ -209,7 +209,23 @@ A complete production transport sample is in `samples/production-mtls/config.yam
 After installing the credentials and setting station environment variables, run
 `uv run python samples/basic-station/main.py --listen --config samples/production-mtls/config.yaml`.
 
-## Firmware filenames
+## Firmware programming by MCU family
+
+The built-in `firmware_flash` stage is a **Nordic nRF** backend: it invokes
+`nrfutil device program`. The `nrfutil_device_recover` and `nrfutil_reset`
+stages also use Nordic nrfutil. A programmer with `kind: jlink` identifies the
+probe; it does not make these stages generic J-Link flashers for every MCU.
+
+| Target family | Programming support | Erase configuration |
+| --- | --- | --- |
+| Nordic nRF | Built-in `firmware_flash` through nrfutil | `chip_erase_mode`, described below; defaults to no erase |
+| STM32 | Requires a custom stage factory using an STM32-capable programming backend | Define the erase policy in that backend; Nordic `chip_erase_mode` does not configure it |
+
+There is currently no built-in STM32 flash/recover stage. Changing
+`target_device` to an STM32 part does not select an STM32 backend. Register a
+separate custom stage kind for it, as with other station-specific stages.
+
+### Firmware filenames
 
 The `firmware_flash` stage's `path` supports `*` in firmware filenames inside
 ZIP and 7z archives, for example:
@@ -229,7 +245,13 @@ Files may be nested inside the archive. Include a subdirectory in `path` to
 narrow the match, such as `build/steller-asset_tracker-*.hex`. The programmer
 receives the resolved file with its actual filename.
 
-Firmware programming uses read verification and an explicit `chip_erase_mode`.
+### Nordic nRF erase policy
+
+The built-in Nordic `firmware_flash` stage uses read verification and an
+explicit nrfutil `chip_erase_mode`. UICR below refers to Nordic's user
+information configuration registers; these settings do not describe STM32
+programming or erase behaviour.
+
 The default is `ERASE_NONE`: flashing does not request any internal flash or
 UICR erase. Erasing requires an explicit stage setting or a separate recover
 stage. Earlier versions relied on nrfutil's full-erase default; stations that
