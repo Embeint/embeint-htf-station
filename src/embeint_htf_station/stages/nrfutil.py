@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.firmware import FirmwareCache, FirmwareError
@@ -115,10 +116,7 @@ class FirmwareFlashStage:
             )
             await logger.log("info", f"using firmware file {firmware_path}")
             await self._command_runner(
-                _nrfutil_device_command((
-                    "program", "--firmware", str(firmware_path),
-                    "--options", f"chip_erase_mode={self._settings.chip_erase_mode},verify=VERIFY_READ",
-                ), programmer),
+                _nrfutil_program_command(firmware_path, self._settings, programmer),
                 logger,
             )
             outcome = "passed"
@@ -160,6 +158,17 @@ def _describe_programmer(programmer: ProgrammerSettings | None) -> str:
     if programmer.target_device:
         parts.append(f"target={programmer.target_device}")
     return ", ".join(parts)
+
+
+def _nrfutil_program_command(
+    firmware_path: Path,
+    settings: StageSettings,
+    programmer: ProgrammerSettings | None,
+) -> tuple[str, ...]:
+    return _nrfutil_device_command((
+        "program", "--firmware", str(firmware_path),
+        "--options", f"chip_erase_mode={settings.chip_erase_mode},verify=VERIFY_READ",
+    ), programmer)
 
 
 def _nrfutil_device_command(

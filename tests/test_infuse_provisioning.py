@@ -29,7 +29,8 @@ def test_infuse_provisioning_generates_little_endian_uicr_hex() -> None:
     ))
 
 
-async def test_infuse_provisioning_stage_programs_generated_hex(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", [None, "ERASE_NONE", "ERASE_ALL", "ERASE_CTRL_AP", "ERASE_RANGES_TOUCHED_BY_FIRMWARE"])
+async def test_infuse_provisioning_stage_programs_generated_hex(tmp_path: Path, mode: str | None) -> None:
     commands: list[tuple[str, ...]] = []
 
     async def fake_run_command(args, logger) -> None:
@@ -39,6 +40,7 @@ async def test_infuse_provisioning_stage_programs_generated_hex(tmp_path: Path) 
         StageSettings(
             name="Device Provisioning",
             kind="infuse_provisioning",
+            **({"chip_erase_mode": mode} if mode is not None else {}),
             programmer="jlink_1",
             board_pool="kudu",
             uicr=(
@@ -76,6 +78,7 @@ async def test_infuse_provisioning_stage_programs_generated_hex(tmp_path: Path) 
     hex_path = Path(commands[0][4])
     assert hex_path.exists()
     assert commands[0][-2:] == ("--serial-number", "823000667")
+    assert commands[0][5:7] == ("--options", f"chip_erase_mode={mode or 'ERASE_NONE'},verify=VERIFY_READ")
     assert ":08D50000F7F6B43574F2FFFF" in hex_path.read_text(encoding="ascii")
 
 

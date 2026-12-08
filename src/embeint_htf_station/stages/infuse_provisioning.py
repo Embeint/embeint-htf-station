@@ -17,7 +17,7 @@ from embeint_htf_station.stages.base import StageContext, StageLogger, StageOutp
 from embeint_htf_station.stages.nrfutil import (
     NrfutilError,
     _describe_programmer,
-    _nrfutil_device_command,
+    _nrfutil_program_command,
     _resolve_programmer,
     _run_command,
 )
@@ -89,7 +89,7 @@ class InfuseProvisioningStage:
                 )
 
             await self._run_command(
-                _nrfutil_device_command(("program", "--firmware", str(hex_path)), programmer),
+                _nrfutil_program_command(hex_path, self._settings, programmer),
                 logger,
             )
             outcome = "passed"
