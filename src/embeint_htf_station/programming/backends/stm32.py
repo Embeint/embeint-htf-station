@@ -1,0 +1,114 @@
+"""ST STM32 backend using STM32CubeProgrammer CLI over ST-LINK SWD/JTAG.
+
+Source: ST UM2237 (Rev 31). ``-w`` "is preceded by the erase operation" of the
+sectors it programs, so a no-erase request adds ``--skiperase`` (UM2237 section
+3.2.42, added in Rev 24 / STM32CubeProgrammer 2.16). Older CLIs without that
+option are not supported for no-erase programming.
+
+Scope: internal flash of STM32 MCUs supported by STM32CubeProgrammer through
+ST-LINK. STM32MP MPUs, external loaders, bootloader (UART/USB DFU) interfaces
+and option-byte provisioning are not part of this backend.
+"""
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from embeint_htf_station.programming.backends.base import CliBackend
+from embeint_htf_station.programming.interface import (
+    Capabilities,
+    EraseMode,
+    Operation,
+    ProgramRequest,
+    ProgrammingError,
+)
+from embeint_htf_station.stages.base import StageLogger
+
+CAPABILITIES = Capabilities(
+    backend="stm32cubeprogrammer",
+    vendor="STMicroelectronics",
+    tool="STM32_Programmer_CLI (STM32CubeProgrammer >= 2.16)",
+    probe_kinds=frozenset({"stlink"}),
+    operations=frozenset({
+        Operation.PROGRAM, Operation.ERASE, Operation.RECOVER, Operation.RESET,
+        Operation.READ_MEMORY, Operation.VERIFY,
+    }),
+    program_erase_modes=frozenset(EraseMode),
+    standalone_erase_modes=frozenset({EraseMode.ALL}),
+    image_suffixes=frozenset({".hex", ".bin", ".elf", ".srec", ".s19"}),
+    families=("STM32 Cortex-M MCUs supported by STM32CubeProgrammer over ST-LINK (not STM32MP)",),
+    notes=(
+        "erase_mode none uses --skiperase; touched_ranges uses the tool's own pre-download sector erase.",
+        "recover runs -rdu (RDP level 1 -> 0), which mass-erases flash on the device.",
+        "serial_number (ST-LINK sn=) is required so multi-probe stations cannot select the wrong probe.",
+    ),
+)
+
+
+class Stm32CubeProgrammerBackend(CliBackend):
+    name = "stm32cubeprogrammer"
+    capabilities = CAPABILITIES
+    default_executable = "STM32_Programmer_CLI"
+
+    def validate_settings(self) -> None:
+        if self.programmer is None:
+            raise ProgrammingError("backend stm32cubeprogrammer requires a named programmer")
+        super().validate_settings()
+        if self.programmer.serial_number in (None, ""):
+            raise ProgrammingError("backend stm32cubeprogrammer requires the ST-LINK serial_number")
+        target = (self.programmer.target_device or "").strip().lower()
+        if not target.startswith("stm32") or target.startswith("stm32mp"):
+            raise ProgrammingError(
+                "backend stm32cubeprogrammer requires target_device naming an STM32 MCU (e.g. stm32l476rg); "
+                "STM32MP MPUs are not supported",
+            )
+        transport = (self.programmer.transport or "swd").lower()
+        if transport not in {"swd", "jtag"}:
+            raise ProgrammingError(f"backend stm32cubeprogrammer supports transport swd or jtag, not {transport}")
+
+    def connect_args(self) -> list[str]:
+        assert self.programmer is not None
+        args = [f"port={(self.programmer.transport or 'swd').upper()}", f"sn={self.programmer.serial_number}"]
+        if self.programmer.speed_khz is not None:
+            args.append(f"freq={self.programmer.speed_khz}")
+        if self.programmer.connect_under_reset:
+            args.append("mode=UR")
+        return [self.executable, "-c", *args]
+
+    def program_command(self, request: ProgramRequest) -> tuple[str, ...]:
+        command = self.connect_args()
+        if request.erase is EraseMode.ALL:
+            command.extend(("-e", "all"))
+        elif request.erase is EraseMode.NONE:
+            command.append("--skiperase")
+        command.extend(("-w", str(request.image)))
+        if request.load_address is not None:
+            command.append(f"0x{request.load_address:08X}")
+        if request.verify:
+            command.append("-v")
+        if request.reset_after:
+            command.append("-rst")
+        return tuple(command)
+
+    async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
+        self._check_program_request(request)
+        await self._run(self.program_command(request), logger)
+
+    async def erase(self, mode: EraseMode, logger: StageLogger) -> None:
+        self._require_standalone_erase(mode)
+        await self._run((*self.connect_args(), "-e", "all"), logger)
+
+    async def recover(self, logger: StageLogger) -> None:
+        await super().recover(logger)
+        await self._run((*self.connect_args(), "-rdu"), logger)
+
+    async def reset(self, logger: StageLogger) -> None:
+        await super().reset(logger)
+        await self._run((*self.connect_args(), "-rst"), logger)
+
+    async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:
+        def command(path: Path) -> Sequence[str]:
+            return (*self.connect_args(), "--upload", f"0x{address:08X}", str(length), str(path))
+
+        return await self._read_to_file(command, address, length, logger)
+
