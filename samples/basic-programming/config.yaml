@@ -18,7 +18,7 @@ stages:
     programmer: jlink_1
   - name: Flash Firmware
     kind: firmware_flash
-    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+    chip_erase_mode: ERASE_ALL
     programmer: jlink_1
     firmware_id: 12b0cbe8-71d9-43fa-97b3-02202cf7d593
     firmware_version: latest

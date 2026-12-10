@@ -35,14 +35,14 @@ def test_flash_erase_mode_defaults_to_no_erase_and_rejects_unknown_modes() -> No
 
 
 @pytest.mark.parametrize("sample", ["basic-programming", "basic-validation", "one-programmer-testjig", "two-programmer-infuse-jig"])
-def test_programming_samples_explicitly_select_range_erase(sample: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_programming_samples_explicitly_select_full_erase(sample: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTF_ORG_ID", "org-1")
     monkeypatch.setenv("HTF_STATION_ID", "station-1")
     settings = load_settings_from_yaml(Path(__file__).parents[1] / "samples" / sample / "config.yaml")
     stages = [stage for plan in settings.plans for stage in plan.stages]
     flashes = [stage for stage in stages if stage.kind == "firmware_flash"]
     assert flashes
-    assert all(stage.chip_erase_mode == "ERASE_RANGES_TOUCHED_BY_FIRMWARE" for stage in flashes)
+    assert all(stage.chip_erase_mode == "ERASE_ALL" for stage in flashes)
     assert all(stage.chip_erase_mode == "ERASE_NONE" for stage in stages if stage.kind == "infuse_provisioning")
 
 
@@ -57,7 +57,7 @@ def test_two_programmer_infuse_jig_sample_is_valid(monkeypatch: pytest.MonkeyPat
     assert [plan.lane for plan in settings.plans] == ["left", "right"]
     assert settings.plans[0].stages[0].programmer == "jlink_left"
     assert settings.plans[1].stages[0].programmer == "jlink_right"
-    right_provisioning = settings.plans[1].stages[2]
+    right_provisioning = next(stage for stage in settings.plans[1].stages if stage.kind == "infuse_provisioning")
     assert right_provisioning.locks == ("infuse_api", "board_pool:kudu")
     assert right_provisioning.after[0].lane == "left"
     assert right_provisioning.after[0].stage == "Left provisioning"

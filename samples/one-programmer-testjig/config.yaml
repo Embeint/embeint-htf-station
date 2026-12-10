@@ -21,7 +21,7 @@ stages:
     programmer: jlink_1
   - name: Flash Validation Firmware
     kind: firmware_flash
-    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+    chip_erase_mode: ERASE_ALL
     programmer: jlink_1
     firmware_id: 9a720fc7-1ce5-414d-ab99-b7b4fecea319
     firmware_version: latest
@@ -36,6 +36,14 @@ stages:
   - name: Device Erase Production
     kind: nrfutil_device_recover
     programmer: jlink_1
+  # Finish full-erase flashing before writing the production ID into UICR.
+  - name: Flash Release Firmware
+    kind: firmware_flash
+    chip_erase_mode: ERASE_ALL
+    programmer: jlink_1
+    firmware_id: fb7558d3-66c9-452a-bae9-7356395d6cbd
+    firmware_version: latest
+    path: zephyr/zephyr.hex
   - name: Get Hardware ID
     kind: hardware_id
     programmer: jlink_1
@@ -48,10 +56,3 @@ stages:
         bytes: 8
         value: infuse_id
         endian: LSB
-  - name: Flash Release Firmware
-    kind: firmware_flash
-    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
-    programmer: jlink_1
-    firmware_id: fb7558d3-66c9-452a-bae9-7356395d6cbd
-    firmware_version: latest
-    path: zephyr/zephyr.hex

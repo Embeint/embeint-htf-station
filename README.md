@@ -271,13 +271,15 @@ change `nrfutil_device_recover` or other stage kinds.
 **Recovery does not leave a guaranteed blank application image.** On nRF52,
 nRF53, nRF54L and nRF91, [nrfutil recover](https://docs.nordicsemi.com/r/bundle/nrfutil/page/nrfutil-device/nrfutil-device-recover.html)
 erases the device and then writes helper firmware to keep debug access open.
-For flash-backed nRF52/nRF53/nRF91 targets, explicitly select
-`ERASE_RANGES_TOUCHED_BY_FIRMWARE` on the subsequent application flash so it can
+Explicitly select an erase mode on the subsequent application flash so it can
 replace that helper. Do not assume a successful recover makes `ERASE_NONE`
-sufficient. The samples explicitly select range erase for their firmware
-images; the stage default remains no erase.
+sufficient. The programming samples select `ERASE_ALL` for every validation and
+release firmware flash. Their sequence is recover → flash validation → validate
+→ flash release with full erase → provision UICR. The basic programming samples
+omit stages they do not demonstrate. All full-erase flashes finish before
+provisioning, so a later flash cannot erase the newly written Infuse ID.
 
-For recover → provision UICR → flash release, recover before provisioning,
+For a custom recover → provision UICR → flash release plan, recover before provisioning,
 leave provisioning at `ERASE_NONE`, then explicitly range-erase the release's
 application pages. Ensure the release image contains no UICR records, or that
 erase can remove provisioning. `infuse_provisioning` also defaults to no erase
@@ -286,11 +288,12 @@ validation image. Rewriting non-blank UICR may require a deliberate recover and
 reprovisioning sequence; no automatic erase is attempted.
 
 ```yaml
-  - name: Flash provisioned release
+  # In the samples, this full-erase flash runs before infuse_provisioning.
+  - name: Flash release before provisioning
     kind: firmware_flash
     firmware_id: your-release-id
     path: release.hex
-    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+    chip_erase_mode: ERASE_ALL
 ```
 
 ## Project ID pools
