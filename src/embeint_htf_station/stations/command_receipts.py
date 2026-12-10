@@ -170,7 +170,7 @@ def _command_runs(command: Command) -> tuple[ReceiptRun, ...]:
 
 def _receipt_run(payload: dict[str, object]) -> ReceiptRun | None:
     run_id = payload.get("runId")
-    if not isinstance(run_id, str) or not run_id.strip():
+    if not is_canonical_run_id(run_id):
         return None
     dut_id = payload.get("dutId")
     lane = payload.get("lane")
@@ -179,3 +179,13 @@ def _receipt_run(payload: dict[str, object]) -> ReceiptRun | None:
         dut_id=dut_id if isinstance(dut_id, str) else "unknown",
         lane=lane if isinstance(lane, str) else "default",
     )
+
+
+def is_canonical_run_id(value: object) -> bool:
+    """Keep queued/report IDs identical to the durable receipt's UUID keys."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False

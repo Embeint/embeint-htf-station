@@ -97,23 +97,43 @@ async def test_failure_stops_before_release_flash_without_commit_stage(station):
                for topic, payload in publisher.messages if topic.endswith("/stage"))
 
 
-def test_flat_plan_cannot_recover_after_provisioning():
+@pytest.mark.parametrize("destructive", [
+    "kind: nrfutil_device_recover",
+    "kind: nordic_checked_recover",
+    "kind: nordic_wait_for_target\n    recover_before_identify: true",
+    "kind: firmware_flash\n    chip_erase_mode: ERASE_ALL",
+    "kind: nordic_checked_firmware_flash\n    chip_erase_mode: ERASE_CTRL_AP",
+])
+def test_flat_plan_cannot_recover_after_provisioning(destructive):
     with pytest.raises(ConfigError, match="must precede provisioning"):
-        parse_runtime_plans_from_yaml_text("""stages:
+        parse_runtime_plans_from_yaml_text("""runtime_schema: 2
+required_capabilities: [operator-prompts-v1, nordic-production-v1]
+operator: {transport: web}
+failure_policy: stop
+stages:
   - name: Provision
     kind: infuse_provisioning
   - name: Erase
-    kind: nrfutil_device_recover
-""", ())
+    DESTRUCTIVE
+""".replace("DESTRUCTIVE", destructive), ())
 
 
-def test_explicit_recover_before_provisioning_is_allowed():
-    _, plans = parse_runtime_plans_from_yaml_text("""stages:
+@pytest.mark.parametrize("destructive", [
+    "kind: nrfutil_device_recover",
+    "kind: nordic_checked_recover",
+    "kind: nordic_wait_for_target\n    recover_before_identify: true",
+])
+def test_explicit_recover_before_provisioning_is_allowed(destructive):
+    _, plans = parse_runtime_plans_from_yaml_text("""runtime_schema: 2
+required_capabilities: [operator-prompts-v1, nordic-production-v1]
+operator: {transport: web}
+failure_policy: stop
+stages:
   - name: Recover
-    kind: nrfutil_device_recover
+    DESTRUCTIVE
   - name: Provision
     kind: infuse_provisioning
-""", ())
+""".replace("DESTRUCTIVE", destructive), ())
     assert len(plans[0].stages) == 2
 
 
@@ -127,8 +147,11 @@ async def test_validation_requires_matching_device_id_after_provisioning(reporte
     assert result.outcome == expected
 
 
-@pytest.mark.parametrize("revision", [None, 6, True])
-async def test_run_plan_command_is_rejected_before_enqueueing(station, monkeypatch, revision):
+@pytest.mark.parametrize("revision,run_id", [
+    (None, None), (6, None), (True, None),
+    (7, "not-a-uuid"), (7, str(uuid4()).upper()), (7, uuid4().hex),
+])
+async def test_run_plan_command_is_rejected_before_enqueueing(station, monkeypatch, revision, run_id):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -140,7 +163,7 @@ async def test_run_plan_command_is_rejected_before_enqueueing(station, monkeypat
     hardware = AsyncMock()
     monkeypatch.setattr(station, "_run_test", hardware)
     command = Command(id=uuid4(), kind="run-plan", payload={
-        "runId": str(uuid4()), "dutId": "DUT", "configRevision": revision,
+        "runId": run_id or str(uuid4()), "dutId": "DUT", "configRevision": revision,
     })
 
     async def messages(*args, **kwargs):
@@ -154,8 +177,11 @@ async def test_run_plan_command_is_rejected_before_enqueueing(station, monkeypat
     monkeypatch.setattr(basic, "renewing_messages", messages)
     await station._serve_session()
     hardware.assert_not_awaited()
-    result = next(body for topic, body in publisher.messages if topic.endswith("/result"))
-    assert result["outcome"] == "error"
+    results = [body for topic, body in publisher.messages if topic.endswith("/result")]
+    if run_id is None:
+        assert results[0]["outcome"] == "error"
+    else:
+        assert not results  # An invalid ID cannot be encoded in a result contract.
     assert not station._command_receipts.incomplete()
 
 

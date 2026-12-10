@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.firmware import FirmwareCache, FirmwareError
+from embeint_htf_station.processes import run_logged_command
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
 
 
@@ -191,36 +191,6 @@ def _required_value(value: str | None, field_name: str) -> str:
 
 
 async def _run_command(args: Sequence[str], logger: StageLogger) -> None:
-    await logger.log("info", f"running: {' '.join(args)}")
-    process = await asyncio.create_subprocess_exec(
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    try:
-        await _stream_process(process, logger)
-    except asyncio.CancelledError:
-        process.terminate()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=5)
-        except TimeoutError:
-            process.kill()
-            await process.wait()
-        raise
-    exit_code = await process.wait()
+    exit_code = await run_logged_command(args, logger)
     if exit_code != 0:
         raise NrfutilError(f"nrfutil exited with status {exit_code}")
-
-
-async def _stream_process(process: asyncio.subprocess.Process, logger: StageLogger) -> None:
-    async def stream_output(stream: asyncio.StreamReader | None, level: str) -> None:
-        if stream is None:
-            return
-        while line := await stream.readline():
-            await logger.log(level, line.decode("utf-8", errors="replace").rstrip())
-
-    await asyncio.gather(
-        stream_output(process.stdout, "info"),
-        stream_output(process.stderr, "warning"),
-    )

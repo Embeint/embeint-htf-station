@@ -625,7 +625,13 @@ def _validate_stage_dependencies(
                 continue
             for other_plan in plans:
                 for destructive in other_plan.stages:
-                    if destructive.kind != "nrfutil_device_recover":
+                    recovers = destructive.kind in {"nrfutil_device_recover", "nordic_checked_recover"} or (
+                        destructive.kind == "nordic_wait_for_target" and destructive.recover_before_identify
+                    )
+                    erases = destructive.kind in {"firmware_flash", "nordic_checked_firmware_flash"} and (
+                        destructive.chip_erase_mode in {"ERASE_ALL", "ERASE_CTRL_AP"}
+                    )
+                    if not (recovers or erases):
                         continue
                     if (
                         destructive.programmer is not None

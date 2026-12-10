@@ -116,3 +116,42 @@ def test_command_receipts_prune_oldest_completed_claims(tmp_path) -> None:
     receipts = list((tmp_path / "command-receipts" / "station-1").glob("*.receipt"))
     assert len(receipts) == 2
     assert any(receipt.stem == str(commands[-1].id) for receipt in receipts)
+
+
+@pytest.mark.parametrize("bad_id", ["not-a-uuid", str(uuid4()).upper(), uuid4().hex, "", None])
+async def test_malformed_run_ids_are_not_persisted_or_queued(tmp_path, monkeypatch, bad_id):
+    import asyncio
+    from embeint_htf_station.config import StageSettings
+    from embeint_htf_station.stations.scheduler import RunPlan
+
+    station = BasicStation(settings(tmp_path))
+    station._plans = {"left": RunPlan("left", (StageSettings(name="No hardware"),))}
+    queues = {"left": asyncio.Queue()}
+    command = Command(id=uuid4(), kind="run-batch", payload={"runs": [
+        {"runId": str(uuid4()), "dutId": "DUT", "lane": "left"},
+        {"runId": bad_id, "dutId": "DUT", "lane": "right"},
+    ]})
+    assert station._command_receipts.claim(command)
+    assert len(station._command_receipts.incomplete()[0].runs) == 1
+    publisher = Publisher()
+    assert await station._enqueue_batch(publisher, command.payload, queues, command.id) == 0
+    assert queues["left"].empty()
+    station._command_receipts.complete(command.id)
+    assert not station._command_receipts.incomplete()
+    assert [p["runId"] for t, p in publisher.messages if t.endswith("/result")] == [command.payload["runs"][0]["runId"]]
+
+
+async def test_restart_retires_invalid_legacy_receipt_without_poisoning_valid_runs(tmp_path):
+    from embeint_htf_station.stations.command_receipts import CommandReceipt, ReceiptRun
+
+    station = BasicStation(settings(tmp_path))
+    command = run_command()
+    assert station._command_receipts.claim(command)
+    valid_id = command.payload["runId"]
+    station._command_receipts._replace(CommandReceipt(command.id, "run-batch", "pending", (
+        ReceiptRun("not-a-uuid", "BAD", "right"), ReceiptRun(valid_id, "DUT", "left"),
+    )))
+    publisher = Publisher()
+    await station._recover_interrupted_commands(publisher)
+    assert not station._command_receipts.incomplete()
+    assert [p["runId"] for t, p in publisher.messages if t.endswith("/result")] == [valid_id]

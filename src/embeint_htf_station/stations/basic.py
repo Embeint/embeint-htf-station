@@ -44,7 +44,7 @@ from embeint_htf_station.stations.scheduler import (
     find_active_run_by_id,
     run_lane_worker,
 )
-from embeint_htf_station.stations.command_receipts import CommandConflict, CommandReceiptStore
+from embeint_htf_station.stations.command_receipts import CommandConflict, CommandReceiptStore, is_canonical_run_id
 from embeint_htf_station.messaging.report_outbox import ReportOutbox
 from embeint_htf_station.stations.stage_runner import StageRunner, StageScopedLogger as _StageScopedLogger, TestResult
 
@@ -211,6 +211,10 @@ class BasicStation:
                         self._command_receipts.complete(command.id)
                         continue
 
+                    if not is_canonical_run_id(payload.get("runId")):
+                        log.warning("basic_station.command_invalid_run_id")
+                        self._command_receipts.complete(command.id)
+                        continue
                     dut_id = payload.get("dutId")
                     if not isinstance(dut_id, str) or not dut_id.strip():
                         log.warning("basic_station.command_missing_dut_id")
@@ -295,6 +299,16 @@ class BasicStation:
         if not isinstance(entries, list):
             log.warning("basic_station.batch_invalid", error="runs is required")
             return 0
+        if any(not isinstance(item, dict) or not is_canonical_run_id(item.get("runId")) for item in entries):
+            log.warning("basic_station.batch_invalid", error="canonical UUID run IDs are required")
+            for item in entries:
+                if (isinstance(item, dict) and is_canonical_run_id(item.get("runId"))
+                    and isinstance(item.get("dutId"), str)):
+                    await self._publish_terminal_error(
+                        client, item.get("runId"), item["dutId"], "batch requires canonical UUID run IDs",
+                        str(item.get("lane", "default")),
+                    )
+            return 0
         command_revision = payload.get("configRevision")
         configuration_error = await self._configuration_error(command_revision)
         if configuration_error is not None:
@@ -372,6 +386,11 @@ class BasicStation:
     async def _publish_terminal_error(
         self, client: _Publisher, run_id: str | None, dut_id: str, reason: str, lane: str = "default",
     ) -> None:
+        if run_id is not None and not is_canonical_run_id(run_id):
+            # Old receipts may contain IDs accepted by earlier runtimes. Retire
+            # them without constructing a UUID-constrained report on reconnect.
+            log.warning("basic_station.invalid_run_id_not_reportable")
+            return
         await self._stage_runner.publish_terminal_error(client, run_id, dut_id, reason, lane)
 
     async def _configuration_error(self, command_revision: object) -> str | None:
