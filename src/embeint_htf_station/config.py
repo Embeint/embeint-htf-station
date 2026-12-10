@@ -274,6 +274,8 @@ def parse_runtime_plans_from_yaml_text(
     ``default`` lane.
     """
     data = _parse_yaml_text(text, Path("<runtime-yaml>"))
+    if data.get("stages") is None and data.get("plans") is None:
+        raise ConfigError("Server configuration requires explicit stages or plans")
     lanes = parse_lane_settings(data, programmers)
     return lanes, parse_lane_plan_settings(data, lanes, parse_stage_settings(data))
 
@@ -362,7 +364,9 @@ def parse_lane_plan_settings(
         if lanes:
             raise ConfigError("Config section 'plans' is required when 'lanes' is configured")
         stages = fallback_stages if fallback_stages is not None else parse_stage_settings(data)
-        return (LanePlanSettings(lane="default", stages=stages),)
+        flat_plans = (LanePlanSettings(lane="default", stages=stages),)
+        _validate_stage_dependencies(flat_plans, {"default": {stage.name for stage in stages}})
+        return flat_plans
     if not isinstance(raw_plans, list):
         raise ConfigError("Config section 'plans' must be a list")
     if not raw_plans:
@@ -603,6 +607,36 @@ def _validate_stage_dependencies(
             graph[(plan.lane, plan.stages[index].name)].add(
                 (plan.lane, plan.stages[index - 1].name),
             )
+
+    def precedes(first: tuple[str, str], second: tuple[str, str]) -> bool:
+        pending, seen = list(graph[second]), set()
+        while pending:
+            node = pending.pop()
+            if node == first:
+                return True
+            if node not in seen:
+                seen.add(node)
+                pending.extend(graph[node])
+        return False
+
+    for plan in plans:
+        for provision in plan.stages:
+            if provision.kind != "infuse_provisioning":
+                continue
+            for other_plan in plans:
+                for destructive in other_plan.stages:
+                    if destructive.kind != "nrfutil_device_recover":
+                        continue
+                    if (
+                        destructive.programmer is not None
+                        and provision.programmer is not None
+                        and destructive.programmer != provision.programmer
+                    ):
+                        continue
+                    if not precedes((other_plan.lane, destructive.name), (plan.lane, provision.name)):
+                        raise ConfigError(
+                            f"Destructive stage '{destructive.name}' must precede provisioning '{provision.name}'",
+                        )
 
     visiting: set[tuple[str, str]] = set()
     visited: set[tuple[str, str]] = set()

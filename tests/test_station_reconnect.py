@@ -25,7 +25,7 @@ async def test_reconnect_stops_previous_scheduler_and_active_run(tmp_path, monke
     heartbeat_ready = asyncio.Event()
     schedulers = []
     command = Command(id=uuid4(), kind="run-plan", payload={
-        "runId": str(uuid4()), "dutId": "DUT-001", "lane": "default",
+        "configRevision": 1, "runId": str(uuid4()), "dutId": "DUT-001", "lane": "default",
     })
 
     class ObservedScheduler(LaneScheduler):
@@ -66,7 +66,7 @@ async def test_reconnect_stops_previous_scheduler_and_active_run(tmp_path, monke
 
     monkeypatch.setattr(basic, "LaneScheduler", ObservedScheduler)
     monkeypatch.setattr(basic, "connect", connect)
-    monkeypatch.setattr(station, "_load_runtime_configuration", AsyncMock())
+    monkeypatch.setattr(station, "_fetch_runtime_configuration", lambda: basic.RuntimeConfiguration(1, "stages:\n  - name: smoke\n    wait_seconds: 0\n"))
     monkeypatch.setattr(station, "_run_test", run_test)
     monkeypatch.setattr(station, "_serve_heartbeat_loop", heartbeat)
     monkeypatch.setattr(station, "_publish_aborted_without_stages", AsyncMock())
@@ -86,7 +86,7 @@ async def test_certificate_handover_keeps_aiomqtt_inflight_buffered_and_teardown
         firmware_cache_dir=str(tmp_path / "firmware"),
     ))
     commands = [Command(id=uuid4(), kind="run-plan", payload={
-        "runId": str(uuid4()), "dutId": f"DUT-{index}", "lane": "default",
+        "configRevision": 1, "runId": str(uuid4()), "dutId": f"DUT-{index}", "lane": "default",
     }) for index in range(3)]
     messages = [aiomqtt.Message("commands", command.model_dump_json().encode(), 1, False, index, None)
                 for index, command in enumerate(commands)]
@@ -157,7 +157,7 @@ async def test_certificate_handover_keeps_aiomqtt_inflight_buffered_and_teardown
     monkeypatch.setattr(basic, "connect", connect)
     monkeypatch.setattr(basic, "renewing_messages", fast_messages)
     monkeypatch.setattr(asyncio, "to_thread", to_thread)
-    monkeypatch.setattr(station, "_load_runtime_configuration", AsyncMock())
+    monkeypatch.setattr(station, "_fetch_runtime_configuration", lambda: basic.RuntimeConfiguration(1, "stages:\n  - name: smoke\n    wait_seconds: 0\n"))
     monkeypatch.setattr(station, "_run_test", run_test)
     monkeypatch.setattr(station, "_serve_heartbeat_loop", heartbeat)
     with pytest.raises(Reconnected):

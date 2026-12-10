@@ -399,17 +399,17 @@ async def test_explicit_pool_reference_takes_precedence_over_builtin(monkeypatch
     assert ':0410000009000000' in Path(commands[0][4]).read_text()
 
 
-async def test_bad_runtime_configuration_preserves_previous_plan(capsys):
+async def test_bad_runtime_configuration_discards_previous_plan(capsys):
     station = BasicStation(station_settings())
-    old_plans = station._plans.copy()
     bad_yaml = 'stages:\n  - name: Program\n    provisioning_source: id-pool\n'
     with pytest.raises(ConfigError, match='provisioning_source'):
         parse_stage_settings_from_yaml_text(bad_yaml)
     station._fetch_runtime_configuration = lambda: RuntimeConfiguration(revision=9, yaml=bad_yaml)
-    await station._load_runtime_configuration()
-    assert station._plans == old_plans
+    with pytest.raises(ConfigError, match="valid server configuration"):
+        await station._load_runtime_configuration()
+    assert station._plans == {}
     assert station._runtime_config_revision is None
-    assert 'configuration_invalid' in capsys.readouterr().out
+    assert 'configuration_unavailable' in capsys.readouterr().out
 
 
 def test_value_references_are_recursive_single_pass_and_require_existing_values():

@@ -85,6 +85,15 @@ class InfuseValidationStage:
             if state.summary_substituted_tests:
                 await logger.log("warning", "Corrupted RTT output: accepting exact firmware completion summary; "
                     "individual PASS records missing: " + ", ".join(sorted(state.summary_substituted_tests)))
+            expected = context.get_output_value("provisioning.infuse_id")
+            if expected is not None:
+                try:
+                    expected_id = int(str(expected), 16) if str(expected).lower().startswith("0x") else int(str(expected))
+                    actual_id = int(state.infuse_id, 16) if state.infuse_id is not None else None
+                except ValueError:
+                    raise InfuseValidationError("invalid provisioned or reported Infuse ID") from None
+                if actual_id != expected_id:
+                    raise InfuseValidationError("reported Infuse ID is missing or does not match provisioning.infuse_id")
             for hook in self._hooks:
                 await hook.validate(state, logger)
             if state.infuse_id is not None:

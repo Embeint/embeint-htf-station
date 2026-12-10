@@ -552,3 +552,26 @@ Legacy stations remain accepted and have no observations. The DUT summary keeps
 every run's history, promotes successful captures, retains omitted fields on
 retests, and flags changes to hardware ID, IMEI, ICCID, or IMSI. Report readers can
 fetch structured data without requesting raw console logs.
+
+## Runtime configuration and production safety
+
+Stations require a successfully fetched server configuration with explicit stages
+or plans. Fetch, authentication, revision-type and YAML errors clear local and
+previous-session plans and stop startup; a hardware-only local configuration no
+longer enables a demo fallback. Both legacy `run-plan` and `run-batch` producers
+must provide a positive integer `configRevision` matching the loaded revision.
+The station checks the live server revision at admission and again after queueing,
+before touching hardware. A server edit rejects new work with a restart message;
+active work retains its loaded revision. API outages reject new work.
+
+`failure_policy` now defaults to `stop`, so a failed stage aborts the remaining
+stages even without a variable-commit stage. Diagnostic plans can explicitly opt
+into `continue`; product wrappers should reject that policy for production.
+Empty plans cannot pass. Built-in recovery must precede Infuse provisioning on
+the same programmer, including cross-lane operations that would otherwise race.
+Custom provisioning/erase stages still require product-specific validation.
+
+RTT validation after provisioning requires a reported Infuse ID matching
+`provisioning.infuse_id`; absent, malformed or mismatched IDs fail. Functional
+validation before provisioning remains supported. Current main's explicit erase
+policy, read verification and UICR-preserving programming are retained.
