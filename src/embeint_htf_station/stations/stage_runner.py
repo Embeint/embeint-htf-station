@@ -161,6 +161,8 @@ class StageRunner:
                     run_context.require_secret(name)
             await self._publish_heartbeat(client, "running", run_id, [activity] if activity else None)
             await logger.log("info", f"starting basic test for DUT {dut_id} on lane {lane}")
+            if not run_stages:
+                raise ValueError("run plan must contain at least one stage")
             for index, stage in enumerate(run_stages):
                 await self.publish_stage_update(client, lane, run_id, index, stage.name, "pending")
 
@@ -462,7 +464,7 @@ class StageRunner:
     async def publish_terminal_error(
         self,
         client: Publisher,
-        run_id: str,
+        run_id: str | None,
         dut_id: str,
         reason: str,
         lane: str = "default",

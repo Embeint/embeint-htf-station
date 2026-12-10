@@ -39,7 +39,8 @@ async def test_run_once_keeps_captures_local_and_off_the_wire(tmp_path, monkeypa
         firmware_cache_dir=str(tmp_path / "firmware"), stages=(StageSettings(name="Read", kind="probe"),)),
         stage_factories={"probe": CaptureStage})
     monkeypatch.setattr(basic, "connect", connect)
-    monkeypatch.setattr(station, "_load_runtime_configuration", AsyncMock())
+    monkeypatch.setattr(station, "_fetch_runtime_configuration", lambda: basic.RuntimeConfiguration(
+        7, "stages:\n  - name: Read\n    kind: probe\n"))
     monkeypatch.setattr(station, "_load_station_secrets", AsyncMock())
     result = await station.run_once("DUT")
     assert result.report()["observations"][0]["value"] == "0000123"
@@ -118,7 +119,7 @@ async def test_run_plan_uses_the_only_named_lane(tmp_path, monkeypatch) -> None:
 
     finished = asyncio.Event()
     run_id = str(uuid4())
-    command = Command(id=uuid4(), kind="run-plan", payload={"runId": run_id, "dutId": "DUT"})
+    command = Command(id=uuid4(), kind="run-plan", payload={"runId": run_id, "dutId": "DUT", "configRevision": 7})
 
     class NamedPublisher(Publisher):
         async def publish(self, topic, payload, qos=0):
@@ -142,7 +143,16 @@ async def test_run_plan_uses_the_only_named_lane(tmp_path, monkeypatch) -> None:
         firmware_cache_dir=str(tmp_path / "firmware"), lanes=(LaneSettings(name="modem", programmer="probe"),),
         plans=(LanePlanSettings(lane="modem", stages=(StageSettings(name="Read", kind="print", wait_seconds=0),)),)))
     monkeypatch.setattr(basic, "connect", connect)
-    monkeypatch.setattr(station, "_load_runtime_configuration", AsyncMock())
+    monkeypatch.setattr(station, "_fetch_runtime_configuration", lambda: basic.RuntimeConfiguration(7, """lanes:
+  - name: modem
+    programmer: probe
+plans:
+  - lane: modem
+    stages:
+      - name: Read
+        kind: print
+        wait_seconds: 0
+"""))
     monkeypatch.setattr(station, "_load_station_secrets", AsyncMock())
     await asyncio.wait_for(station._serve_session(), 5)
     final = next(message for topic, message in publisher.messages if topic.endswith("/result"))

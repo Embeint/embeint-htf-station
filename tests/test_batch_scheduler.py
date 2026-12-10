@@ -162,7 +162,7 @@ async def test_dependency_failure_finishes_only_dependent_lane_and_aborts_remain
     assert any(message[1].get("status") == "aborted" for message in publisher.messages if message[0].endswith("/stage"))
 
 
-async def test_non_batch_run_ignores_cross_lane_dependencies() -> None:
+async def test_non_batch_run_rejects_unavailable_cross_lane_dependencies() -> None:
     station, publisher = make_station(), Publisher()
     dependent = (StageSettings(name="dependent", kind="probe", after=(
         StageDependencySettings(lane="left", stage="left flash", outcome="passed"),
@@ -170,8 +170,8 @@ async def test_non_batch_run_ignores_cross_lane_dependencies() -> None:
 
     result = await station._run_test(publisher, "R", str(uuid4()), stages=dependent, lane="right")
 
-    assert result.outcome == "passed"
-    assert ProbeStage.completed == ["dependent"]
+    assert result.outcome == "failed"
+    assert ProbeStage.completed == []
 
 
 async def test_invalid_batch_entry_publishes_terminal_error_result() -> None:

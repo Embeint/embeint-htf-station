@@ -154,7 +154,7 @@ class BasicStation:
             scheduler = LaneScheduler(
                 client,
                 self._plans,
-                self._run_test,
+                self._run_queued_test,
                 self._publish_aborted_without_stages,
                 self._complete_queued_command,
             )
@@ -221,6 +221,14 @@ class BasicStation:
                             self._command_receipts.complete(command.id)
                         continue
 
+                    configuration_error = await self._configuration_error(payload.get("configRevision"))
+                    if configuration_error is not None:
+                        if isinstance(payload.get("runId"), str):
+                            await self._publish_terminal_error(client, payload["runId"], dut_id.strip(), configuration_error)
+                            self._command_receipts.complete_run(command.id, payload["runId"])
+                        else:
+                            self._command_receipts.complete(command.id)
+                        continue
                     plan = self._run_plan_from_payload(payload)
                     if plan is None:
                         if isinstance(payload.get("runId"), str):
@@ -288,7 +296,8 @@ class BasicStation:
             log.warning("basic_station.batch_invalid", error="runs is required")
             return 0
         command_revision = payload.get("configRevision")
-        if command_revision != self._runtime_config_revision:
+        configuration_error = await self._configuration_error(command_revision)
+        if configuration_error is not None:
             log.warning(
                 "basic_station.batch_revision_mismatch",
                 command_revision=command_revision,
@@ -303,7 +312,7 @@ class BasicStation:
                         client,
                         run_id,
                         dut_id,
-                        f"configuration revision mismatch: command={command_revision}, loaded={self._runtime_config_revision}",
+                        configuration_error,
                         lane if isinstance(lane, str) else "default",
                     )
                     if command_id is not None:
@@ -361,9 +370,51 @@ class BasicStation:
         await self._stage_runner.publish_aborted(client, run_id, dut_id, lane)
 
     async def _publish_terminal_error(
-        self, client: _Publisher, run_id: str, dut_id: str, reason: str, lane: str = "default",
+        self, client: _Publisher, run_id: str | None, dut_id: str, reason: str, lane: str = "default",
     ) -> None:
         await self._stage_runner.publish_terminal_error(client, run_id, dut_id, reason, lane)
+
+    async def _configuration_error(self, command_revision: object) -> str | None:
+        loaded = self._runtime_config_revision
+        if type(command_revision) is not int or command_revision < 1 or command_revision != loaded:
+            return f"configuration revision mismatch: command={command_revision}, loaded={loaded}; restart station"
+        try:
+            current = await asyncio.to_thread(self._fetch_runtime_configuration)
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+            return "cannot verify current server configuration; run rejected"
+        if current.revision != loaded:
+            return f"server configuration changed: current={current.revision}, loaded={loaded}; restart station"
+        return None
+
+    async def _run_queued_test(
+        self,
+        client: _Publisher,
+        dut_id: str,
+        run_id: str | None,
+        *,
+        stages: Sequence[StageSettings] | None = None,
+        lane: str = "default",
+        publish_idle_on_finish: bool = True,
+        batch_results: Mapping[tuple[str, str], asyncio.Future[str]] | None = None,
+        activity: _LaneActivity | None = None,
+    ) -> TestResult:
+        # Recheck after queueing, before touching hardware. Configuration stays
+        # immutable for this MQTT session, including while another lane runs.
+        reason = await self._configuration_error(self._runtime_config_revision)
+        if reason is None:
+            return await self._run_test(
+                client, dut_id, run_id, stages=stages, lane=lane,
+                publish_idle_on_finish=publish_idle_on_finish,
+                batch_results=batch_results, activity=activity,
+            )
+        for (result_lane, _), future in (batch_results or {}).items():
+            if result_lane == lane and not future.done():
+                future.set_result("error")
+        await self._publish_terminal_error(client, run_id, dut_id, reason, lane)
+        now = datetime.now(UTC)
+        return TestResult(run_id, dut_id, "error", self._runtime_config_revision, now, now, (), lane=lane)
 
     async def _run_test(
         self,
@@ -495,27 +546,28 @@ class BasicStation:
     async def _publish_result(self, client: _Publisher, result: TestResult, lane: str) -> None:
         await self._stage_runner.publish_result(client, result, lane)
 
-    async def _load_runtime_configuration(self) -> RuntimeConfiguration | None:
+    async def _load_runtime_configuration(self) -> RuntimeConfiguration:
+        # A failed fetch must not retain either a local fallback or an earlier session.
+        self._runtime_config_revision = None
+        self._plans = {}
+        self._stages = []
         try:
             config = await asyncio.to_thread(self._fetch_runtime_configuration)
-        except (OSError, HTTPException, ValueError, KeyError) as exc:
-            if isinstance(exc, HTTPError):
-                exc.close()
-            log.warning("basic_station.configuration_pull_failed", error=type(exc).__name__)
-            return None
-
-        try:
-            lanes, plans = parse_runtime_plans_from_yaml_text(config.yaml, self._settings.programmers)
+            if type(config.revision) is not int or config.revision < 1:
+                raise ConfigError("configuration revision must be a positive integer")
+            _, plans = parse_runtime_plans_from_yaml_text(config.yaml, self._settings.programmers)
             from pathlib import Path
             from embeint_htf_station.config import _parse_yaml_text
             from embeint_htf_station.operator_config import parse_operator_runtime
-            self._settings.operator_runtime = parse_operator_runtime(_parse_yaml_text(config.yaml, Path("<runtime-yaml>")))
-            self._plans = {plan.lane: _RunPlan(plan.lane, plan.stages) for plan in plans}
-            self._stages = list(next(iter(self._plans.values())).stages)
-        except ConfigError as exc:
-            log.warning("basic_station.configuration_invalid", revision=config.revision, error=str(exc))
-            return config
-
+            runtime = parse_operator_runtime(_parse_yaml_text(config.yaml, Path("<runtime-yaml>")))
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            if isinstance(exc, HTTPError):
+                exc.close()
+            log.error("basic_station.configuration_unavailable", error=type(exc).__name__)
+            raise ConfigError("valid server configuration is required; station cannot run") from None
+        self._settings.operator_runtime = runtime
+        self._plans = {plan.lane: _RunPlan(plan.lane, plan.stages) for plan in plans}
+        self._stages = list(next(iter(self._plans.values())).stages)
         self._runtime_config_revision = config.revision
         log.info("basic_station.configuration_loaded", revision=config.revision, stages=len(self._stages))
         return config
@@ -533,10 +585,10 @@ class BasicStation:
             body = response.read().decode("utf-8")
 
         payload = json.loads(body)
-        return RuntimeConfiguration(
-            revision=int(payload["revision"]),
-            yaml=str(payload["runtimeYaml"]),
-        )
+        revision, runtime_yaml = payload["revision"], payload["runtimeYaml"]
+        if type(revision) is not int or revision < 1 or not isinstance(runtime_yaml, str):
+            raise ValueError("invalid runtime configuration response")
+        return RuntimeConfiguration(revision=revision, yaml=runtime_yaml)
 
     async def _load_station_secrets(self) -> bool:
         if not self._settings.station_key:

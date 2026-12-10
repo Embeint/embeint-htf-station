@@ -71,7 +71,7 @@ class OperatorRuntimeSettings(BaseModel):
     runtime_schema: Literal[1, 2] = 1
     required_capabilities: tuple[str, ...] = Field(default=(), max_length=32)
     operator: OperatorSettings | None = None
-    failure_policy: Literal["stop", "continue"] = "continue"
+    failure_policy: Literal["stop", "continue"] = "stop"
     completion: CompletionSettings | None = None
 
     @model_validator(mode="after")
