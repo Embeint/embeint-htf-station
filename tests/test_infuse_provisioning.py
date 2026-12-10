@@ -64,13 +64,22 @@ async def test_infuse_provisioning_stage_programs_generated_hex(tmp_path: Path, 
         Settings(org_id="org-1", station_id="station-1", firmware_cache_dir=str(tmp_path / "firmware")),
         run_command=fake_run_command,
     )
-    stage._resolve_infuse_values = lambda programmer, hardware_id: {"infuse_id": "0xFFFFF27435B4F6F7"}  # type: ignore[method-assign]
+    from unittest.mock import Mock
+    resolver = Mock(return_value={"infuse_id": "0xFFFFF27435B4F6F7"})
+    stage._resolve_infuse_values = resolver
     logger = FakeLogger()
     context = StageContext(dut_id="0xFFFFF27435B4F6F7")
     context.set_output("Get Hardware ID", "hardware_id", "0011223344556677")
 
     result = await stage.run(logger, context)
 
+    if mode not in {None, "ERASE_NONE"}:
+        assert result.outcome == "failed"
+        assert not commands
+        resolver.assert_not_called()
+        assert context.get_output_value("provisioning.infuse_id") is None
+        assert not list(tmp_path.rglob("*.hex"))
+        return
     assert result.outcome == "passed"
     assert context.get_output_value("provisioning.infuse_id") == "0xFFFFF27435B4F6F7"
     assert len(commands) == 1

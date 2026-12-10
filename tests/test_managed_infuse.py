@@ -111,6 +111,9 @@ async def test_full_shared_production_flow_confirms_chip_preserves_storage_and_c
     c.begin_stage(2, "Provision")
     await provision_managed(stage, logger, c, probe, AsyncMock(side_effect=[b"\xff" * 8, int(ID, 16).to_bytes(8, "little")]))
     stage._run_command.assert_awaited_once()
+    command = stage._run_command.await_args.args[0]
+    assert command[command.index("--options") + 1] == "chip_erase_mode=ERASE_NONE,verify=VERIFY_READ"
+    assert command[-2:] == ("--serial-number", "123")
     c.finish_captures("passed", {})
     path = tmp_path / "production.hex"
     path.write_text(":08000000A0510020C908000016\n:00000001FF\n")
@@ -145,6 +148,24 @@ async def test_provisioning_requires_positive_readback_of_both_mcu_and_id(tmp_pa
     assert c.get_output_value("infuse.provisioned_id") is None
     if bad != "readback":
         runner.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["ERASE_ALL", "ERASE_CTRL_AP", "ERASE_RANGES_TOUCHED_BY_FIRMWARE"])
+async def test_managed_provisioning_rejects_erase_modes_before_any_side_effect(tmp_path, mode):
+    c = context()
+    c.production.update(selected_id=ID, hardware_id=MCU)
+    probe, reader, runner = Mock(external=AsyncMock()), AsyncMock(), AsyncMock()
+    stage = InfuseProvisioningStage(
+        StageSettings(name="Provision", programmer="dut", provisioning_source="managed_infuse", chip_erase_mode=mode),
+        programmers(), Settings(org_id="org", station_id="station", firmware_cache_dir=str(tmp_path)), runner,
+    )
+    with pytest.raises(InfuseProvisioningError, match="ERASE_NONE"):
+        await provision_managed(stage, Logger(), c, probe, reader)
+    assert (await stage.run(Logger(), c)).outcome == "failed"
+    probe.external.assert_not_awaited()
+    reader.assert_not_awaited()
+    runner.assert_not_awaited()
+    assert not list(tmp_path.rglob("*.hex"))
 
 
 async def test_visual_rejection_blocks_every_production_operation(tmp_path):

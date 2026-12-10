@@ -55,6 +55,8 @@ class InfuseProvisioningStage:
         await logger.log("info", "stage started")
 
         try:
+            if self._settings.chip_erase_mode != "ERASE_NONE":
+                raise InfuseProvisioningError("infuse_provisioning requires chip_erase_mode=ERASE_NONE; recover explicitly first")
             if self._settings.provisioning_source == "managed_infuse":
                 from embeint_htf_station.stages.managed_infuse import provision_managed
                 await provision_managed(self, logger, context)

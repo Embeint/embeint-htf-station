@@ -119,6 +119,8 @@ async def read_memory(programmer, address, count):
 
 
 async def provision_managed(stage, logger, context, probe=None, reader=read_memory):
+    if stage._settings.chip_erase_mode != "ERASE_NONE":
+        raise InfuseProvisioningError("infuse_provisioning requires chip_erase_mode=ERASE_NONE; recover explicitly first")
     require_visual(context)
     context.production["provisioned"] = False
     programmer = stage._programmers[stage._settings.programmer]
@@ -142,8 +144,8 @@ async def provision_managed(stage, logger, context, probe=None, reader=read_memo
             raise InfuseProvisioningError("Chip contains different provisioning data; reconcile and recover explicitly")
         writes = (UicrWrite("infuse_id", 0xFF8108, int(identifier, 16), 64, "little"),)
         path = stage._write_hex_file(writes, context.dut_id)
-        from embeint_htf_station.stages.nrfutil import _nrfutil_device_command
-        await stage._run_command(_nrfutil_device_command(("program", "--firmware", str(path)), programmer), logger)
+        from embeint_htf_station.stages.nrfutil import _nrfutil_program_command
+        await stage._run_command(_nrfutil_program_command(path, stage._settings, programmer), logger)
     # The CLI's exit status is not used. Match both the MCU and the exact ID
     # read back from the documented Infuse provisioning storage.
     await confirm_mcu()

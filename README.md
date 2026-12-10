@@ -263,9 +263,10 @@ To erase only firmware-touched ranges, set
 the image contains no UICR records.
 An image containing UICR records can still overwrite that storage. Untouched
 application data also remains. `ERASE_CTRL_AP` is also accepted; unknown values
-fail configuration validation. This setting applies to `firmware_flash` and
-`infuse_provisioning` only; it does not change `nrfutil_device_recover` or other
-stage kinds.
+fail configuration validation. `infuse_provisioning`, including its managed
+Infuse path, requires `ERASE_NONE` and rejects other modes before allocation or
+hardware access. Erase explicitly before provisioning. This setting does not
+change `nrfutil_device_recover` or other stage kinds.
 
 **Recovery does not leave a guaranteed blank application image.** On nRF52,
 nRF53, nRF54L and nRF91, [nrfutil recover](https://docs.nordicsemi.com/r/bundle/nrfutil/page/nrfutil-device/nrfutil-device-recover.html)
@@ -560,6 +561,9 @@ or plans. Fetch, authentication, revision-type and YAML errors clear local and
 previous-session plans and stop startup; a hardware-only local configuration no
 longer enables a demo fallback. Both legacy `run-plan` and `run-batch` producers
 must provide a positive integer `configRevision` matching the loaded revision.
+Run IDs must be canonical UUID strings; malformed or noncanonical IDs reject a
+batch before any lane is queued. Invalid IDs retained in old receipts are retired
+without trying to encode an invalid result during restart recovery.
 The station checks the live server revision at admission and again after queueing,
 before touching hardware. A server edit rejects new work with a restart message;
 active work retains its loaded revision. API outages reject new work.
@@ -567,9 +571,15 @@ active work retains its loaded revision. API outages reject new work.
 `failure_policy` now defaults to `stop`, so a failed stage aborts the remaining
 stages even without a variable-commit stage. Diagnostic plans can explicitly opt
 into `continue`; product wrappers should reject that policy for production.
-Empty plans cannot pass. Built-in recovery must precede Infuse provisioning on
-the same programmer, including cross-lane operations that would otherwise race.
+Empty plans cannot pass. Built-in recovery (including checked recovery and
+recover-before-identify) and full-chip erase flashes must precede Infuse
+provisioning on the same programmer, including cross-lane operations that would
+otherwise race. Range erase still requires an image without UICR records.
 Custom provisioning/erase stages still require product-specific validation.
+
+The shared `run_logged_command` helper streams tool output and stops the process
+tree before returning on cancellation, timeout cancellation or stream/log errors.
+POSIX uses group TERM followed by KILL; Windows uses `taskkill /T /F`.
 
 RTT validation after provisioning requires a reported Infuse ID matching
 `provisioning.infuse_id`; absent, malformed or mismatched IDs fail. Functional
