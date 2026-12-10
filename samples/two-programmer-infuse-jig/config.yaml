@@ -39,14 +39,10 @@ plans:
         kind: nrfutil_device_recover
       - name: Left flash validation firmware
         kind: firmware_flash
-        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+        chip_erase_mode: ERASE_ALL
         firmware_id: replace-with-validation-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
-      - name: Left provisioning
-        kind: infuse_provisioning
-        board_pool: kudu
-        locks: [infuse_api, board_pool:kudu]
       - name: Left validation
         kind: infuse_validation_rtt
         reset_before_capture: true
@@ -55,10 +51,16 @@ plans:
         tests: [BT, MODEM, DISK, FLASH, LED, IMU]
       - name: Left flash release firmware
         kind: firmware_flash
-        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+        chip_erase_mode: ERASE_ALL
         firmware_id: replace-with-release-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
+
+      # Full-erase flashing must finish before the production ID is written.
+      - name: Left provisioning
+        kind: infuse_provisioning
+        board_pool: kudu
+        locks: [infuse_api, board_pool:kudu]
 
   - lane: right
     stages:
@@ -66,20 +68,10 @@ plans:
         kind: nrfutil_device_recover
       - name: Right flash validation firmware
         kind: firmware_flash
-        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+        chip_erase_mode: ERASE_ALL
         firmware_id: replace-with-validation-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
-      # Provisioning shares both the Infuse API and board pool with the left
-      # lane. The dependency makes the intended operator sequence explicit.
-      - name: Right provisioning
-        kind: infuse_provisioning
-        board_pool: kudu
-        locks: [infuse_api, board_pool:kudu]
-        after:
-          - lane: left
-            stage: Left provisioning
-            outcome: passed
       - name: Right validation
         kind: infuse_validation_rtt
         reset_before_capture: true
@@ -88,7 +80,17 @@ plans:
         tests: [BT, MODEM, DISK, FLASH, LED, IMU]
       - name: Right flash release firmware
         kind: firmware_flash
-        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+        chip_erase_mode: ERASE_ALL
         firmware_id: replace-with-release-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
+      # Provision after full-erase flashing. Both lanes share the Infuse API
+      # and board pool; the dependency also makes their order explicit.
+      - name: Right provisioning
+        kind: infuse_provisioning
+        board_pool: kudu
+        locks: [infuse_api, board_pool:kudu]
+        after:
+          - lane: left
+            stage: Left provisioning
+            outcome: passed
