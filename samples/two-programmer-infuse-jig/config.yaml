@@ -39,6 +39,7 @@ plans:
         kind: nrfutil_device_recover
       - name: Left flash validation firmware
         kind: firmware_flash
+        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
         firmware_id: replace-with-validation-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
@@ -54,6 +55,7 @@ plans:
         tests: [BT, MODEM, DISK, FLASH, LED, IMU]
       - name: Left flash release firmware
         kind: firmware_flash
+        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
         firmware_id: replace-with-release-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
@@ -64,6 +66,7 @@ plans:
         kind: nrfutil_device_recover
       - name: Right flash validation firmware
         kind: firmware_flash
+        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
         firmware_id: replace-with-validation-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex
@@ -85,6 +88,7 @@ plans:
         tests: [BT, MODEM, DISK, FLASH, LED, IMU]
       - name: Right flash release firmware
         kind: firmware_flash
+        chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
         firmware_id: replace-with-release-firmware-id
         firmware_version: latest
         path: zephyr/zephyr.hex

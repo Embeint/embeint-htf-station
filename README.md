@@ -209,7 +209,23 @@ A complete production transport sample is in `samples/production-mtls/config.yam
 After installing the credentials and setting station environment variables, run
 `uv run python samples/basic-station/main.py --listen --config samples/production-mtls/config.yaml`.
 
-## Firmware filenames
+## Firmware programming by MCU family
+
+The built-in `firmware_flash` stage is a **Nordic nRF** backend: it invokes
+`nrfutil device program`. The `nrfutil_device_recover` and `nrfutil_reset`
+stages also use Nordic nrfutil. A programmer with `kind: jlink` identifies the
+probe; it does not make these stages generic J-Link flashers for every MCU.
+
+| Target family | Programming support | Erase configuration |
+| --- | --- | --- |
+| Nordic nRF | Built-in `firmware_flash` through nrfutil | `chip_erase_mode`, described below; defaults to no erase |
+| STM32 | Requires a custom stage factory using an STM32-capable programming backend | Define the erase policy in that backend; Nordic `chip_erase_mode` does not configure it |
+
+There is currently no built-in STM32 flash/recover stage. Changing
+`target_device` to an STM32 part does not select an STM32 backend. Register a
+separate custom stage kind for it, as with other station-specific stages.
+
+### Firmware filenames
 
 The `firmware_flash` stage's `path` supports `*` in firmware filenames inside
 ZIP and 7z archives, for example:
@@ -228,6 +244,53 @@ the stage before programming; errors for multiple matches list the filenames.
 Files may be nested inside the archive. Include a subdirectory in `path` to
 narrow the match, such as `build/steller-asset_tracker-*.hex`. The programmer
 receives the resolved file with its actual filename.
+
+### Nordic nRF erase policy
+
+The built-in Nordic `firmware_flash` and `infuse_provisioning` stages both use
+read verification and an explicit nrfutil `chip_erase_mode`. UICR below refers
+to Nordic's user information configuration registers; these settings do not describe STM32
+programming or erase behaviour.
+
+The default is `ERASE_NONE`: flashing does not request any internal flash or
+UICR erase. Erasing requires an explicit stage setting or a separate recover
+stage. `ERASE_NONE` requires the written locations to be programmable without
+an erase; it does not replace conflicting existing flash content. Earlier
+versions relied on nrfutil's full-erase default; stations that need that
+behaviour must now set `chip_erase_mode: ERASE_ALL` explicitly.
+To erase only firmware-touched ranges, set
+`chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE`. This preserves UICR when
+the image contains no UICR records.
+An image containing UICR records can still overwrite that storage. Untouched
+application data also remains. `ERASE_CTRL_AP` is also accepted; unknown values
+fail configuration validation. This setting applies to `firmware_flash` and
+`infuse_provisioning` only; it does not change `nrfutil_device_recover` or other
+stage kinds.
+
+**Recovery does not leave a guaranteed blank application image.** On nRF52,
+nRF53, nRF54L and nRF91, [nrfutil recover](https://docs.nordicsemi.com/r/bundle/nrfutil/page/nrfutil-device/nrfutil-device-recover.html)
+erases the device and then writes helper firmware to keep debug access open.
+For flash-backed nRF52/nRF53/nRF91 targets, explicitly select
+`ERASE_RANGES_TOUCHED_BY_FIRMWARE` on the subsequent application flash so it can
+replace that helper. Do not assume a successful recover makes `ERASE_NONE`
+sufficient. The samples explicitly select range erase for their firmware
+images; the stage default remains no erase.
+
+For recover → provision UICR → flash release, recover before provisioning,
+leave provisioning at `ERASE_NONE`, then explicitly range-erase the release's
+application pages. Ensure the release image contains no UICR records, or that
+erase can remove provisioning. `infuse_provisioning` also defaults to no erase
+so inserting a UICR-only programming stage does not silently erase an existing
+validation image. Rewriting non-blank UICR may require a deliberate recover and
+reprovisioning sequence; no automatic erase is attempted.
+
+```yaml
+  - name: Flash provisioned release
+    kind: firmware_flash
+    firmware_id: your-release-id
+    path: release.hex
+    chip_erase_mode: ERASE_RANGES_TOUCHED_BY_FIRMWARE
+```
 
 ## Project ID pools
 

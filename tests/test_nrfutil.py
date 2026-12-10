@@ -72,7 +72,29 @@ async def test_firmware_flash_uses_resolved_file_and_injected_runner() -> None:
     result = await stage.run(Logger(), StageContext("DUT"))
 
     assert result.outcome == "passed"
-    assert commands == [("nrfutil", "device", "program", "--firmware", "/cache/app.hex")]
+    assert commands == [("nrfutil", "device", "program", "--firmware", "/cache/app.hex",
+                         "--options", "chip_erase_mode=ERASE_NONE,verify=VERIFY_READ")]
+
+
+@pytest.mark.parametrize("mode", ["ERASE_ALL", "ERASE_CTRL_AP", "ERASE_NONE", "ERASE_RANGES_TOUCHED_BY_FIRMWARE"])
+async def test_firmware_flash_passes_configured_erase_mode_and_probe(mode: str) -> None:
+    commands = []
+
+    async def run(command, _logger):
+        commands.append(tuple(command))
+
+    stage = FirmwareFlashStage(
+        StageSettings(name="Release", programmer="dut", firmware_id="firmware-1", path="app.hex", chip_erase_mode=mode),
+        {"dut": ProgrammerSettings(name="dut", kind="jlink", serial_number="1057791939")},
+        Firmware(), run,
+    )
+    result = await stage.run(Logger(), StageContext("DUT"))
+    assert result.outcome == "passed"
+    command = commands[0]
+    assert command[command.index("--options") + 1] == (
+        f"chip_erase_mode={mode},verify=VERIFY_READ"
+    )
+    assert command[command.index("--serial-number") + 1] == "1057791939"
 
 
 @pytest.mark.parametrize("match_count", [0, 1, 2])

@@ -16,6 +16,36 @@ from embeint_htf_station.config import (
 )
 
 
+@pytest.mark.parametrize("key", ["chip_erase_mode", "chipEraseMode"])
+def test_flash_erase_mode_survives_yaml_parsing_and_serialization(key: str) -> None:
+    stage = parse_stage_settings({"stages": [{"name": "Release", "kind": "firmware_flash",
+                                             key: "ERASE_RANGES_TOUCHED_BY_FIRMWARE"}]})[0]
+    assert stage.chip_erase_mode == "ERASE_RANGES_TOUCHED_BY_FIRMWARE"
+    assert StageSettings.model_validate_json(stage.model_dump_json()).chip_erase_mode == stage.chip_erase_mode
+
+
+def test_flash_erase_mode_defaults_to_no_erase_and_rejects_unknown_modes() -> None:
+    assert StageSettings(name="Release").chip_erase_mode == "ERASE_NONE"
+    stage = parse_stage_settings({"stages": [{"name": "Release"}]})[0]
+    assert stage.chip_erase_mode == "ERASE_NONE"
+    assert StageSettings.model_validate_json(stage.model_dump_json()).chip_erase_mode == "ERASE_NONE"
+    for invalid in ("erase_all", "INVALID", "ERASE_NONE,verify=VERIFY_NONE", None):
+        with pytest.raises(ConfigError, match="chip_erase_mode"):
+            parse_stage_settings({"stages": [{"name": "Release", "chip_erase_mode": invalid}]})
+
+
+@pytest.mark.parametrize("sample", ["basic-programming", "basic-validation", "one-programmer-testjig", "two-programmer-infuse-jig"])
+def test_programming_samples_explicitly_select_range_erase(sample: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTF_ORG_ID", "org-1")
+    monkeypatch.setenv("HTF_STATION_ID", "station-1")
+    settings = load_settings_from_yaml(Path(__file__).parents[1] / "samples" / sample / "config.yaml")
+    stages = [stage for plan in settings.plans for stage in plan.stages]
+    flashes = [stage for stage in stages if stage.kind == "firmware_flash"]
+    assert flashes
+    assert all(stage.chip_erase_mode == "ERASE_RANGES_TOUCHED_BY_FIRMWARE" for stage in flashes)
+    assert all(stage.chip_erase_mode == "ERASE_NONE" for stage in stages if stage.kind == "infuse_provisioning")
+
+
 def test_two_programmer_infuse_jig_sample_is_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTF_ORG_ID", "org-1")
     monkeypatch.setenv("HTF_STATION_ID", "station-1")

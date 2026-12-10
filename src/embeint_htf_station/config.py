@@ -54,6 +54,9 @@ class StageSettings(BaseModel):
     firmware_id: str | None = None
     firmware_version: str = "latest"
     path: str | None = None
+    chip_erase_mode: Literal[
+        "ERASE_ALL", "ERASE_CTRL_AP", "ERASE_NONE", "ERASE_RANGES_TOUCHED_BY_FIRMWARE",
+    ] = "ERASE_NONE"
     number_of_tests: int | None = None
     test_timeout_seconds: float = 60.0
     tests: tuple[str, ...] = ()
@@ -492,6 +495,7 @@ def _parse_stage_settings_item_unchecked(
         firmware_id=_optional_str(raw_stage.get("firmware_id", raw_stage.get("firmwareId"))),
         firmware_version=str(raw_stage.get("firmware_version", raw_stage.get("firmwareVersion", "latest"))),
         path=_optional_str(raw_stage.get("path")),
+        chip_erase_mode=raw_stage.get("chip_erase_mode", raw_stage.get("chipEraseMode", "ERASE_NONE")),
         number_of_tests=_optional_int(raw_stage.get("number_of_tests", raw_stage.get("numberOfTests"))),
         test_timeout_seconds=float(
             raw_stage.get("test_timeout_seconds", raw_stage.get("testTimeoutSeconds", 60)),
