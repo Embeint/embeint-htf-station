@@ -1,12 +1,17 @@
 """Firmware image layout: which addresses a programming operation writes.
 
-Only Intel HEX and raw binary (with an explicit load address) are parsed. Other
-formats are passed to tools that understand them, but cannot be checked against
-protected regions or split into per-segment binaries.
+Parsed formats: Intel HEX, raw binary (with an explicit load address), ELF
+(``PT_LOAD`` segments at their physical/load address, which is what flash tools
+write), Motorola S-record, and ZIP archives whose members are all Intel HEX
+(nrfutil multi-image packages; ``.json`` metadata members are ignored). A ZIP
+containing anything else, such as a DFU package's ``.bin``/``.dat``, cannot be
+checked and is rejected when its layout is needed.
 """
 from __future__ import annotations
 
+import struct
 import tempfile
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +19,11 @@ from embeint_htf_station.programming.interface import ImageFile, MemoryRegion, P
 
 HEX_SUFFIXES = frozenset({".hex", ".ihex"})
 BIN_SUFFIXES = frozenset({".bin"})
+ELF_SUFFIXES = frozenset({".elf"})
+SREC_SUFFIXES = frozenset({".srec", ".s19"})
+ZIP_SUFFIXES = frozenset({".zip"})
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
+MAX_ZIP_MEMBERS = 64
 
 
 @dataclass(frozen=True)
@@ -45,8 +54,31 @@ def load_segments(path: Path, load_address: int | None) -> tuple[Segment, ...]:
     if kind in HEX_SUFFIXES:
         if load_address is not None:
             raise ProgrammingError(f"load_address cannot be combined with Intel HEX image {path.name}")
-        return parse_intel_hex(path.read_text(encoding="ascii", errors="strict"), path.name)
-    raise ProgrammingError(f"cannot determine the address layout of {path.name}; use Intel HEX or .bin")
+        return parse_intel_hex(_read_text(path), path.name)
+    if load_address is not None:
+        raise ProgrammingError(f"load_address only applies to raw .bin images, not {path.name}")
+    if kind in ELF_SUFFIXES:
+        return parse_elf(_read_bytes(path), path.name)
+    if kind in SREC_SUFFIXES:
+        return parse_srec(_read_text(path), path.name)
+    if kind in ZIP_SUFFIXES:
+        return parse_hex_zip(path)
+    raise ProgrammingError(
+        f"cannot determine the address layout of {path.name}; use Intel HEX, .bin, ELF, S-record or a ZIP of Intel HEX",
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    if path.stat().st_size > MAX_IMAGE_BYTES:
+        raise ProgrammingError(f"firmware image {path.name} exceeds {MAX_IMAGE_BYTES} bytes")
+    return path.read_bytes()
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return _read_bytes(path).decode("ascii")
+    except UnicodeDecodeError:
+        raise ProgrammingError(f"{path.name} is not an ASCII image file") from None
 
 
 def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
@@ -71,14 +103,7 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
             raise ProgrammingError(f"{name}:{line_no}: Intel HEX checksum mismatch")
         count, offset, kind, data = record[0], int.from_bytes(record[1:3], "big"), record[3], record[4:-1]
         if kind == 0x00:
-            base = upper + offset
-            for index, byte in enumerate(data):
-                address = base + index
-                if address in memory and memory[address] != byte:
-                    raise ProgrammingError(f"{name}:{line_no}: conflicting data at 0x{address:08X}")
-                memory[address] = byte
-            if len(memory) > MAX_IMAGE_BYTES:
-                raise ProgrammingError(f"{name}: image exceeds {MAX_IMAGE_BYTES} bytes")
+            _store(memory, upper + offset, data, f"{name}:{line_no}")
         elif kind == 0x01:
             finished = True
         elif kind == 0x02 and count == 2:
@@ -93,7 +118,20 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
         raise ProgrammingError(f"{name}: missing Intel HEX end-of-file record")
     if not memory:
         raise ProgrammingError(f"{name}: Intel HEX image contains no data")
+    return _segments(memory)
 
+
+def _store(memory: dict[int, int], base: int, data: bytes, where: str) -> None:
+    for index, byte in enumerate(data):
+        address = base + index
+        if address in memory and memory[address] != byte:
+            raise ProgrammingError(f"{where}: conflicting data at 0x{address:08X}")
+        memory[address] = byte
+    if len(memory) > MAX_IMAGE_BYTES:
+        raise ProgrammingError(f"{where}: image exceeds {MAX_IMAGE_BYTES} bytes")
+
+
+def _segments(memory: dict[int, int]) -> tuple[Segment, ...]:
     segments: list[Segment] = []
     run: list[int] = []
     for address in sorted(memory):
@@ -103,6 +141,110 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
         run.append(address)
     segments.append(Segment(run[0], bytes(memory[item] for item in run)))
     return tuple(segments)
+
+
+def parse_srec(text: str, name: str = "image") -> tuple[Segment, ...]:
+    """Motorola S-record: S1/S2/S3 data records with 16/24/32-bit addresses."""
+    memory: dict[int, int] = {}
+    address_bytes = {"1": 2, "2": 3, "3": 4}
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            continue
+        if len(line) < 4 or line[0] != "S" or not line[1].isdigit():
+            raise ProgrammingError(f"{name}:{line_no}: S-record must start with S0-S9")
+        try:
+            record = bytes.fromhex(line[2:])
+        except ValueError:
+            raise ProgrammingError(f"{name}:{line_no}: invalid S-record digits") from None
+        if not record or record[0] != len(record) - 1:
+            raise ProgrammingError(f"{name}:{line_no}: invalid S-record length")
+        if sum(record) & 0xFF != 0xFF:
+            raise ProgrammingError(f"{name}:{line_no}: S-record checksum mismatch")
+        kind = line[1]
+        if kind in address_bytes:
+            width = address_bytes[kind]
+            if len(record) < width + 2:
+                raise ProgrammingError(f"{name}:{line_no}: S-record too short")
+            _store(memory, int.from_bytes(record[1:1 + width], "big"), record[1 + width:-1], f"{name}:{line_no}")
+        elif kind == "4":
+            raise ProgrammingError(f"{name}:{line_no}: unsupported S-record type S4")
+        # S0 header, S5/S6 counts and S7/S8/S9 start addresses write no memory
+    if not memory:
+        raise ProgrammingError(f"{name}: S-record image contains no data")
+    return _segments(memory)
+
+
+def parse_elf(data: bytes, name: str = "image") -> tuple[Segment, ...]:
+    """ELF PT_LOAD segments with file data, placed at their physical (load) address."""
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+        raise ProgrammingError(f"{name}: not a valid ELF file")
+    wide, order = data[4] == 2, "<" if data[5] == 1 else ">"
+    try:
+        if wide:
+            phoff, = struct.unpack_from(order + "Q", data, 0x20)
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 0x36)
+            layout, minimum = order + "IIQQQQQQ", 56
+        else:
+            phoff, = struct.unpack_from(order + "I", data, 0x1C)
+            phentsize, phnum = struct.unpack_from(order + "HH", data, 0x2A)
+            layout, minimum = order + "IIIIIIII", 32
+        if phnum and phentsize < minimum:
+            raise ProgrammingError(f"{name}: invalid ELF program header size")
+        segments: list[Segment] = []
+        for index in range(phnum):
+            fields = struct.unpack_from(layout, data, phoff + index * phentsize)
+            if wide:
+                p_type, _flags, offset, _vaddr, paddr, filesz, _memsz, _align = fields
+            else:
+                p_type, offset, _vaddr, paddr, filesz, _memsz, _flags, _align = fields
+            if p_type != 1 or filesz == 0:  # PT_LOAD with bytes to write
+                continue
+            if offset + filesz > len(data):
+                raise ProgrammingError(f"{name}: ELF segment {index} extends past the end of the file")
+            segments.append(Segment(paddr, data[offset:offset + filesz]))
+    except struct.error:
+        raise ProgrammingError(f"{name}: truncated ELF program headers") from None
+    if not segments:
+        raise ProgrammingError(f"{name}: ELF file has no loadable data")
+    return tuple(sorted(segments, key=lambda segment: segment.address))
+
+
+def parse_hex_zip(path: Path) -> tuple[Segment, ...]:
+    """Layout of a ZIP whose firmware members are all Intel HEX (``.json`` metadata ignored)."""
+    try:
+        archive = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        raise ProgrammingError(f"{path.name} is not a valid ZIP archive") from None
+    with archive:
+        members = [info for info in archive.infolist() if not info.is_dir()]
+        if len(members) > MAX_ZIP_MEMBERS:
+            raise ProgrammingError(f"{path.name} contains more than {MAX_ZIP_MEMBERS} files")
+        memory: dict[int, int] = {}
+        hex_members = 0
+        for info in members:
+            member = Path(info.filename)
+            kind = suffix(member)
+            if kind == ".json":
+                continue
+            if kind not in HEX_SUFFIXES:
+                raise ProgrammingError(
+                    f"cannot determine the address layout of {info.filename} in {path.name}; "
+                    "only ZIP packages of Intel HEX files can be checked (use the .hex image instead)",
+                )
+            if info.file_size > MAX_IMAGE_BYTES:
+                raise ProgrammingError(f"{info.filename} in {path.name} exceeds {MAX_IMAGE_BYTES} bytes")
+            try:
+                text = archive.read(info).decode("ascii")
+            except UnicodeDecodeError:
+                raise ProgrammingError(f"{info.filename} in {path.name} is not an ASCII Intel HEX file") from None
+            where = f"{path.name}/{info.filename}"
+            for segment in parse_intel_hex(text, where):
+                _store(memory, segment.address, segment.data, where)
+            hex_members += 1
+    if not hex_members:
+        raise ProgrammingError(f"{path.name} contains no Intel HEX images")
+    return _segments(memory)
 
 
 def write_segment_files(segments: tuple[Segment, ...], directory: Path) -> tuple[ImageFile, ...]:

@@ -40,7 +40,11 @@ def register_backend(name: str, factory: BackendFactory) -> None:
 
 
 def available_backends(extra: Mapping[str, BackendFactory] | None = None) -> dict[str, BackendFactory]:
-    return {**_BUILTIN, **_REGISTERED, **{key.lower(): value for key, value in (extra or {}).items()}}
+    added = {key.strip().lower(): value for key, value in (extra or {}).items()}
+    reserved = sorted(key for key in added if not key or key in _BUILTIN)
+    if reserved:
+        raise ValueError(f"programming backends cannot replace built-in backends: {', '.join(map(repr, reserved))}")
+    return {**_BUILTIN, **_REGISTERED, **added}
 
 
 def builtin_capabilities() -> tuple[Capabilities, ...]:

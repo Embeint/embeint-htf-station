@@ -103,13 +103,17 @@ class CliBackend:
         if kind in images.BIN_SUFFIXES and request.load_address is None:
             raise ProgrammingError(f"raw binary {request.image.name} requires load_address")
         if self.requires_segments or request.protected_regions:
-            segments = images.load_segments(request.image, request.load_address)
-        if request.protected_regions:
-            if segments is None:
+            try:
+                segments = images.load_segments(request.image, request.load_address)
+            except ProgrammingError as exc:
+                if not request.protected_regions:
+                    raise
                 raise ProgrammingError(
-                    f"protected_regions require an Intel HEX or .bin image so writes can be checked; "
-                    f"got {request.image.name}",
-                )
+                    f"protected regions are set, so {request.image.name} must be checked before writing, "
+                    f"but it cannot be: {exc}",
+                ) from None
+        if request.protected_regions:
+            assert segments is not None
             check_protected_regions(
                 [segment.region for segment in segments], request.protected_regions, request.erase,
                 self.erase_granularity(), self.name,

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import replace
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -100,11 +101,9 @@ class BlhostBackend(CliBackend):
         return values[0]
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        unchecked = ProgramRequest(
-            image=request.image, erase=request.erase, verify=request.verify,
-            reset_after=request.reset_after, load_address=request.load_address,
-        )
-        segments = self._check_program_request(unchecked)
+        # Protected regions are checked below against the queried sector size;
+        # every other field (including vendor_erase_mode) goes through the base checks.
+        segments = self._check_program_request(replace(request, protected_regions=()))
         assert segments is not None
         regions = [segment.region for segment in segments]
         granularity = None

@@ -9,6 +9,10 @@ explicit commands instead:
 * ``erase_mode: touched_ranges`` -> ``flash write_image erase <file>``
 * ``erase_mode: all``            -> ``flash erase_sector <bank> 0 last`` for every bank, then write
 
+``reset_after: true`` ends with ``reset run``. Otherwise the core, halted by
+``reset init`` for flashing, is resumed without another reset so the device
+is not left halted after OpenOCD exits.
+
 The probe is selected with ``adapter serial`` (required). The MCU is described
 by an OpenOCD target script given as ``target_config`` (e.g.
 ``target/stm32f4x.cfg``), so any target with an OpenOCD flash driver can be
@@ -116,7 +120,7 @@ class OpenOcdBackend(CliBackend):
                      else f"flash write_image {image}")
         if request.verify:
             steps.append(f"verify_image {image}")
-        steps.append("reset run" if request.reset_after else "reset halt")
+        steps.append("reset run" if request.reset_after else "resume")
         return self.command(*steps)
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:

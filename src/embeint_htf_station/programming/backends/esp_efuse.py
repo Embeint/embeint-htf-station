@@ -117,12 +117,26 @@ def parse_summary(stdout: str, layout: InfuseIdLayout) -> EfuseState:
     )
 
 
+def espefuse_executable(esptool: str | None) -> str:
+    """espefuse installed next to the configured esptool.
+
+    ``/opt/esptool/esptool.py`` -> ``/opt/esptool/espefuse.py``,
+    ``C:\\tools\\esptool.exe`` -> ``C:\\tools\\espefuse.exe``. An executable not named
+    ``esptool*`` (for example a wrapper script) falls back to ``espefuse`` on PATH.
+    """
+    if not esptool:
+        return "espefuse"
+    cut = max(esptool.rfind("/"), esptool.rfind("\\")) + 1
+    directory, name = esptool[:cut], esptool[cut:]
+    if not name.lower().startswith("esptool"):
+        return "espefuse"
+    return f"{directory}espefuse{name[len('esptool'):]}"
+
+
 def espefuse_args(backend: Any) -> list[str]:
     """Connection arguments for espefuse, matching the esptool backend's port and chip."""
     programmer = backend.programmer
-    configured = programmer.executable
-    executable = str(Path(configured).with_name("espefuse")) if configured and "/" in configured else "espefuse"
-    args = [executable, "--chip", backend.chip, "--port", str(programmer.port)]
+    args = [espefuse_executable(programmer.executable), "--chip", backend.chip, "--port", str(programmer.port)]
     if programmer.baud_rate is not None:
         args.extend(("--baud", str(programmer.baud_rate)))
     args.extend(("--before", "default-reset"))

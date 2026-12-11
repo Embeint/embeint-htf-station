@@ -7,6 +7,8 @@ fixtures mirror ``espefuse`` 5.1 ``summary --format json`` output captured in
 from __future__ import annotations
 
 import json
+import struct
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -15,10 +17,11 @@ from embeint_htf_station.config import ProgrammerSettings, ProtectedRegionSettin
 from embeint_htf_station.programming import EraseMode, ProgramRequest, ProgrammingError, UnsupportedOperationError
 from embeint_htf_station.programming.backends.esp_efuse import block_image, layout_for, parse_summary
 from embeint_htf_station.programming.backends.openocd import OpenOcdBackend
-from embeint_htf_station.programming.interface import CommandOutput
+from embeint_htf_station.programming.interface import CommandOutput, MemoryRegion
 from embeint_htf_station.stages import infuse_efuse
 from embeint_htf_station.stages.base import StageContext
 from embeint_htf_station.stages.hardware_id import HardwareIdStage
+from embeint_htf_station.stages.id_pool import PoolReservation
 from embeint_htf_station.stages.infuse_efuse import InfuseEfuseProvisioningStage
 from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningStage
 from embeint_htf_station.stages.programming import FirmwareFlashStage, McuEraseStage, McuRecoverStage
@@ -133,7 +136,8 @@ async def test_blank_chip_is_burned_once_and_verified() -> None:
     assert [command[-3:] for command in runner.commands if "summary" in command] == [
         ("summary", "--format", "json")] * 2  # before and after the burn
     assert context.get_output_value("provisioning.infuse_id") == f"0x{INFUSE_ID:016X}"
-    assert context.get_output_value("efuse.infuse_id") == "burned"
+    assert context.get_output_value("efuse.infuse_id") == f"0x{INFUSE_ID:016X}"
+    assert context.get_output_value("efuse.status") == "burned"
 
 
 async def test_already_provisioned_chip_passes_without_burning() -> None:
@@ -142,7 +146,7 @@ async def test_already_provisioned_chip_passes_without_burning() -> None:
     context = context_with_hardware_id()
     assert (await stage.run(Logger(), context)).outcome == "passed"
     assert chip.burned == [] and not any("burn-block-data" in command for command in runner.commands)
-    assert context.get_output_value("efuse.infuse_id") == "already_provisioned"
+    assert context.get_output_value("efuse.status") == "already_provisioned"
 
 
 async def test_chip_with_different_id_is_never_rewritten() -> None:
@@ -214,18 +218,39 @@ async def test_efuse_stage_rejects_unsupported_chip_and_backend() -> None:
     assert "requires backend esptool" in logger.entries[-1][1]
 
 
-async def test_efuse_stage_can_allocate_from_id_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    class Reservation:
-        values = {"infuse_id": str(INFUSE_ID)}
+def pool(monkeypatch: pytest.MonkeyPatch, value: str) -> list[tuple]:
+    calls: list[tuple] = []
+    reservation = PoolReservation({"infuse_id": value}, {"infuse_id": "6f0d1c2e-0000-4000-8000-000000000001"})
+    monkeypatch.setattr(infuse_efuse, "allocate_variables", lambda *args: calls.append(args) or reservation)
+    return calls
 
-    calls = []
-    monkeypatch.setattr(infuse_efuse, "allocate_variables", lambda *args: calls.append(args) or Reservation())
-    monkeypatch.setattr(infuse_efuse, "store_reservation", lambda *args: None)
+
+async def test_efuse_stage_id_pool_value_stays_committable(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = pool(monkeypatch, str(INFUSE_ID))
     chip = EfuseChip()
     stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
-    assert (await stage.run(Logger(), StageContext("DUT"))).outcome == "passed"
+    context = StageContext("DUT")
+    assert (await stage.run(Logger(), context)).outcome == "passed"
     assert calls[0][2] == ("infuse_id",)
     assert chip.burned == [block_image(INFUSE_ID, layout_for("esp32s3"))]
+    # commit_variables requires the output to equal the reserved value exactly
+    assert context.get_output_value("provisioning.infuse_id") == context.reserved_values["infuse_id"] == str(INFUSE_ID)
+    assert context.get_output_value("efuse.infuse_id") == f"0x{INFUSE_ID:016X}"
+
+
+async def test_efuse_stage_id_pool_rerun_matches_claimed_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool(monkeypatch, str(INFUSE_ID))  # the pool returns the row already claimed for this DUT ID
+    chip = EfuseChip(block_image(INFUSE_ID, layout_for("esp32s3")))
+    stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
+    context = StageContext("DUT")
+    assert (await stage.run(Logger(), context)).outcome == "passed"
+    assert chip.burned == [] and context.get_output_value("efuse.status") == "already_provisioned"
+
+    pool(monkeypatch, "4660")  # a different DUT ID claimed a different row
+    stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
+    logger = Logger()
+    assert (await stage.run(logger, StageContext("OTHER"))).outcome == "failed"
+    assert "rerun with the DUT ID used when it was burned" in logger.entries[-1][1] and chip.burned == []
 
 
 async def test_hardware_id_stage_reads_esp32_factory_mac() -> None:
@@ -257,7 +282,7 @@ async def test_openocd_program_never_uses_erasing_program_helper(erase, steps) -
     await OpenOcdBackend(OPENOCD, runner).program(ProgramRequest(Path("/fw/app.hex"), erase), Logger())
     tcl = runner.commands[0][len(PREFIX):]
     assert runner.commands[0][:len(PREFIX)] == PREFIX
-    assert tcl == tuple(item for step in ("reset init", *steps, "verify_image {/fw/app.hex} 0 ihex", "reset halt",
+    assert tcl == tuple(item for step in ("reset init", *steps, "verify_image {/fw/app.hex} 0 ihex", "resume",
                                           "shutdown") for item in ("-c", step))
     assert not any(item.startswith("program ") for item in runner.commands[0])
 
@@ -410,3 +435,154 @@ def test_unknown_erase_unit_uses_conservative_rounding(tmp_path: Path) -> None:
     check_protected_regions(image, [MemoryRegion(0x08000000 + CONSERVATIVE_ERASE_UNIT,
                                                  0x08000010 + CONSERVATIVE_ERASE_UNIT, "cal")],
                             EraseMode.TOUCHED_RANGES, None, "stm32cubeprogrammer")
+
+
+# -- release images after provisioning (zip / ELF / S-record) ----------------
+
+async def test_release_zip_after_provisioning_is_checked_not_blocked(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    context = StageContext("DUT")
+    assert (await uicr_provisioning(tmp_path, runner).run(Logger(), context)).outcome == "passed"
+
+    def zipped(name: str, members: dict[str, bytes]) -> Path:
+        path = tmp_path / name
+        with zipfile.ZipFile(path, "w") as archive:
+            for member, data in members.items():
+                archive.writestr(member, data)
+        return path
+
+    app = write_hex(tmp_path / "app.hex", [data_record(0x0000, b"\x00" * 4)]).read_bytes()
+    uicr = write_hex(tmp_path / "uicr.hex", [ela_record(0x00FF), data_record(0x8000, b"\x00" * 4)]).read_bytes()
+    cases = [
+        (zipped("release.zip", {"manifest.json": b"{}", "app.hex": app}), None),
+        (zipped("bad.zip", {"manifest.json": b"{}", "app.hex": app, "uicr.hex": uicr}),
+         "overlapping protected region Provision:infuse_id"),
+        (zipped("dfu.zip", {"manifest.json": b"{}", "app.bin": b"\x00", "app.dat": b"\x00"}),
+         "cannot determine the address layout of app.bin in dfu.zip"),
+    ]
+    for image, message in cases:
+        runner.commands.clear()
+        logger = Logger()
+        stage = FirmwareFlashStage(
+            StageSettings(name="Release", programmer="j", firmware_id="fw", path=image.name),
+            {"j": ProgrammerSettings(name="j", kind="jlink")}, Firmware(image), runner,  # type: ignore[arg-type]
+        )
+        outcome = (await stage.run(logger, context)).outcome
+        if message is None:
+            assert outcome == "passed", logger.entries
+            assert len(runner.commands) == 1
+        else:
+            assert outcome == "failed" and message in logger.entries[-1][1], logger.entries
+            assert runner.commands == []
+
+
+def elf32(segments: list[tuple[int, int, bytes, int]]) -> bytes:
+    """Minimal little-endian ELF32 with (p_type, paddr, data, vaddr) program headers."""
+    header_size, entry = 52, 32
+    offset = header_size + entry * len(segments)
+    headers, payload = b"", b""
+    for p_type, paddr, data, vaddr in segments:
+        headers += struct.pack("<IIIIIIII", p_type, offset + len(payload), vaddr, paddr, len(data), len(data), 5, 4)
+        payload += data
+    ident = b"\x7fELF" + bytes([1, 1, 1]) + bytes(9)
+    header = ident + struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, 0, header_size, 0, 0, header_size, entry,
+                                 len(segments), 0, 0, 0)
+    return header + headers + payload
+
+
+def srec(kind: str, address: int, data: bytes) -> str:
+    width = {"0": 2, "1": 2, "2": 3, "3": 4, "5": 2, "7": 4, "8": 3, "9": 2}[kind]
+    body = bytes([width + len(data) + 1]) + address.to_bytes(width, "big") + data
+    return f"S{kind}{body.hex().upper()}{(~sum(body)) & 0xFF:02X}"
+
+
+def test_elf_and_srec_layouts_use_load_addresses(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.image import load_segments
+
+    elf = tmp_path / "app.elf"
+    # .data: runs from RAM (vaddr) but is loaded from flash (paddr); PT_NOTE is ignored
+    elf.write_bytes(elf32([(1, 0x08000000, b"\x01" * 8, 0x08000000), (1, 0x08000100, b"\x02" * 4, 0x20000000),
+                           (4, 0x0, b"note", 0x0)]))
+    assert [(s.address, len(s.data)) for s in load_segments(elf, None)] == [(0x08000000, 8), (0x08000100, 4)]
+
+    s19 = tmp_path / "app.s19"
+    s19.write_text("\n".join([srec("0", 0, b"hdr"), srec("1", 0x1000, b"\xAA\xBB"), srec("3", 0x08000000, b"\x01"),
+                              srec("9", 0, b"")]))
+    assert [(s.address, s.data) for s in load_segments(s19, None)] == [(0x1000, b"\xAA\xBB"), (0x08000000, b"\x01")]
+
+    bad = tmp_path / "bad.srec"
+    bad.write_text(srec("1", 0x1000, b"\xAA")[:-2] + "00")
+    with pytest.raises(ProgrammingError, match="checksum"):
+        load_segments(bad, None)
+    with pytest.raises(ProgrammingError, match="not a valid ELF"):
+        (tmp_path / "x.elf").write_bytes(b"\x7fELX" + bytes(60))
+        load_segments(tmp_path / "x.elf", None)
+
+
+async def test_openocd_elf_release_is_checked_against_protected_regions(tmp_path: Path) -> None:
+    elf = tmp_path / "app.elf"
+    elf.write_bytes(elf32([(1, 0x08000000, b"\x01" * 8, 0x08000000)]))
+    protected = (MemoryRegion(0x08000004, 0x08000008, "id"),)
+    runner = FakeRunner()
+    with pytest.raises(ProgrammingError, match="overlapping protected region id"):
+        await OpenOcdBackend(OPENOCD, runner).program(ProgramRequest(elf, protected_regions=protected), Logger())
+    assert runner.commands == []
+
+
+# -- smaller review fixes ------------------------------------------------------
+
+async def test_blhost_rejects_nordic_vendor_erase_mode(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.backends.nxp import BlhostBackend
+
+    image = write_hex(tmp_path / "app.hex", [data_record(0x0000, b"\x00" * 4)])
+    programmer = ProgrammerSettings(name="nxp", kind="usb", backend="blhost", usb_id="0x1fc9:0x0021",
+                                    target_device="mcxn947")
+    runner = FakeRunner()
+    with pytest.raises(ProgrammingError, match="chip_erase_mode"):
+        await BlhostBackend(programmer, runner).program(
+            ProgramRequest(image, EraseMode.ALL, vendor_erase_mode="ERASE_CTRL_AP"), Logger(),
+        )
+    assert runner.commands == []
+
+
+def test_station_supplied_backends_cannot_replace_builtins() -> None:
+    from embeint_htf_station.programming.registry import create_backend
+
+    with pytest.raises(ValueError, match="cannot replace built-in backends: 'esptool'"):
+        create_backend(ESP_S3, backends={"ESPTool": lambda p, r: None})  # type: ignore[arg-type,return-value]
+
+
+@pytest.mark.parametrize(("raw", "message"), [
+    ({"backend": 1}, "backend must be a string"),
+    ({"transport": ["swd"]}, "transport must be a string"),
+    ({"flash_sector_size": "4k"}, "flash_sector_size must be an integer"),
+])
+def test_invalid_programmer_field_types_are_config_errors(raw, message) -> None:
+    from embeint_htf_station.config import ConfigError, parse_programmer_settings
+
+    with pytest.raises(ConfigError, match=message):
+        parse_programmer_settings({"programmers": [{"name": "p", "kind": "serial", **raw}]})
+
+
+@pytest.mark.parametrize(("esptool", "espefuse"), [
+    (None, "espefuse"),
+    ("esptool", "espefuse"),
+    ("esptool.py", "espefuse.py"),
+    ("/opt/esptool/esptool.py", "/opt/esptool/espefuse.py"),
+    ("/usr/local/bin/esptool", "/usr/local/bin/espefuse"),
+    ("C:\\tools\\esptool.exe", "C:\\tools\\espefuse.exe"),
+    ("/opt/bin/esp-wrapper", "espefuse"),
+])
+def test_espefuse_is_found_next_to_configured_esptool(esptool, espefuse) -> None:
+    from embeint_htf_station.programming.backends.esp_efuse import espefuse_executable
+
+    assert espefuse_executable(esptool) == espefuse
+
+
+async def test_hardware_id_blank_address_still_reads_esp32_factory_mac() -> None:
+    runner = FakeRunner(respond=EfuseChip())
+    context = StageContext("DUT")
+    stage = HardwareIdStage(StageSettings(name="Read MAC", kind="hardware_id", programmer="esp",
+                                          hardware_id_address=""), {"esp": ESP_S3}, runner)
+    assert (await stage.run(Logger(), context)).outcome == "passed"
+    assert context.get_output_value("hardware_id") == "240ac4112233"

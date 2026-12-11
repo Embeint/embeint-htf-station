@@ -240,7 +240,7 @@ command runs):
 | verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare | ✓ `verify_image` |
 | standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` | ✓ every bank |
 | recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — | — (target-specific in OpenOCD) |
-| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` |
+| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` (without `reset_after`, the core halted for flashing is resumed) |
 | read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` | ✓ `dump_image` |
 | factory identity (`hardware_id`, no address) | Nordic address table | — | ✓ factory MAC (`espefuse summary`) | — | — |
 | image formats | `.hex`, `.zip` | `.hex`, `.bin`+`load_address`, `.elf`, `.srec`, `.s19` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address`, `.elf`, `.s19` |
@@ -294,9 +294,13 @@ choose erase pages themselves. Unless the programmer sets `flash_sector_size`,
 the check assumes a conservative 256 KiB erase unit, which is at least the
 largest sector of the supported families. On parts with mixed sector sizes
 (for example STM32F4/F7), set `flash_sector_size` to the **largest** sector near
-the image, never a smaller one. Protected-region checks need Intel HEX or `.bin`
-images. The station knows no universal register map: addresses come from
-product configuration.
+the image, never a smaller one. Protected-region checks read the image's
+addresses from Intel HEX, `.bin` (with `load_address`), ELF (`PT_LOAD` at the
+load address), S-record, or a `.zip` whose firmware members are all Intel HEX
+(nrfutil multi-image packages; `.json` metadata is ignored). An image that
+cannot be read this way, such as a DFU `.zip` of `.bin`/`.dat`, is rejected
+while protected regions apply; flash the `.hex` instead. The station knows no
+universal register map: addresses come from product configuration.
 
 Ranges written by `infuse_provisioning` are protected automatically for the
 rest of the run. A later release `firmware_flash` that would write them, or
@@ -394,6 +398,17 @@ writing. It refuses to continue if the MAC differs from the run's
 - a different ID burned → fails; eFuse is never rewritten
 - blank → burns once, reads back and verifies
 
+Reruns match because the Infuse API returns the same ID for the same hardware
+ID, and the ID pool returns the row already claimed for the same DUT ID. With
+`provisioning_source: id_pool`, rerun with the DUT ID used for the first burn;
+a new DUT ID claims a new row, which the stage refuses.
+
+Outputs: `provisioning.infuse_id` (the API value, or the pool value exactly as
+reserved, so a later `commit_variables` stage matches), `efuse.infuse_id`
+(`0x` + 16 hex digits) and `efuse.status` (`burned` or `already_provisioned`).
+`espefuse` is taken from next to the programmer's `executable` (for example
+`/opt/esptool/esptool.py` → `/opt/esptool/espefuse.py`), otherwise from `PATH`.
+
 **Storage contract** (Infuse firmware must read the same location; upstream
 infuse-sdk does not provide an Espressif reader yet). The ID is a
 little-endian `uint64`, as in the Nordic UICR and STM32 OTP layouts. Blank
@@ -430,7 +445,8 @@ Implement the `ProgrammingBackend` protocol and declare its `Capabilities`.
 Subclassing `programming.backends.base.CliBackend` gives you the runner,
 timeout and erase/protected-region checks. Then register it with
 `programming.register_backend("name", factory)` or pass
-`BasicStation(..., programming_backends={"name": factory})`. Programmers select
+`BasicStation(..., programming_backends={"name": factory})`. Neither can replace
+a built-in backend name. Programmers select
 it with `backend: name`. Other NXP tools (LinkServer, pyOCD), additional
 families and other vendors fit this way, without changing stages. Many of them
 are already reachable through the `openocd` backend with a J-Link or CMSIS-DAP

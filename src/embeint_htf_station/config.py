@@ -518,10 +518,18 @@ def _programming_fields(raw: dict[str, Any], label: str) -> dict[str, Any]:
         if len(present) > 1 and raw[present[0]] != raw[present[1]]:
             raise ConfigError(f"{label} sets both {present[0]} and {present[1]}")
         if present:
-            value = raw[present[0]]
+            key = present[0]
+            value = raw[key]
             if field_name == "flash_sector_size" and isinstance(value, str):
-                value = int(value, 0)
-            values[field_name] = value.strip().lower() if field_name in {"backend", "transport"} else value
+                try:
+                    value = int(value, 0)
+                except ValueError:
+                    raise ConfigError(f"{label}: {key} must be an integer or 0x-prefixed hex value") from None
+            if field_name in {"backend", "transport"}:
+                if not isinstance(value, str):
+                    raise ConfigError(f"{label}: {key} must be a string")
+                value = value.strip().lower()
+            values[field_name] = value
     try:
         ProgrammerSettings(name="check", kind="check", **values)
     except ValidationError as exc:

@@ -53,7 +53,7 @@ class HardwareIdStage:
             else:
                 backend = create_backend(programmer, self._command_runner, self._backends)
                 await logger.log("info", backend.describe())
-                explicit = self._settings.hardware_id_address is not None
+                explicit = _optional_int(self._settings.hardware_id_address) is not None
                 if not explicit and backend.capabilities.supports(Operation.READ_IDENTITY):
                     # Factory identity (e.g. ESP32 factory MAC); no address map needed.
                     await logger.log("info", f"reading factory identity through backend {backend.name}")

@@ -10,6 +10,15 @@ hardware ID (Infuse API or ID pool), then:
 
 Flashing firmware cannot reach eFuse, so later release images can never replace
 the ID. Burning requires ``efuse_burn: true`` on the stage.
+
+Reruns: the Infuse API returns the same ID for the same hardware ID, and the
+ID pool returns the row already claimed for the same DUT ID, so a rerun on a
+burned board matches. With the ID pool, the DUT ID must stay the same across
+reruns; a new DUT ID claims a new row and the stage refuses the mismatch.
+
+Outputs: ``provisioning.infuse_id`` (the API value, or the pool value exactly as
+reserved so ``commit_variables`` matches), ``efuse.infuse_id`` (``0x`` + 16 hex
+digits) and ``efuse.status`` (``burned`` or ``already_provisioned``).
 """
 from __future__ import annotations
 
@@ -68,16 +77,21 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             check_burnable(state, efuse.layout, efuse.chip)  # before reserving or allocating an ID
 
         infuse_id = _parse_infuse_id(await self._infuse_id(state.factory_mac, programmer, context))
-        context.set_output(settings.name, f"provisioning.{INFUSE_ID_KEY}", f"0x{infuse_id:016X}")
         context.set_output(settings.name, "hardware_id", state.factory_mac)
+        context.set_output(settings.name, "efuse.infuse_id", f"0x{infuse_id:016X}")
 
         if current == infuse_id:
-            context.set_output(settings.name, "efuse.infuse_id", "already_provisioned")
+            context.set_output(settings.name, "efuse.status", "already_provisioned")
             await logger.log("info", f"Infuse ID 0x{infuse_id:016X} already burned; nothing to do")
             return
         if current != 0:
+            hint = (
+                " (the ID pool claims rows per DUT ID; rerun with the DUT ID used when it was burned)"
+                if settings.provisioning_source == "id_pool" else ""
+            )
             raise EfuseError(
-                f"eFuse already holds Infuse ID 0x{current:016X}, expected 0x{infuse_id:016X}; eFuse cannot be rewritten",
+                f"eFuse already holds Infuse ID 0x{current:016X}, expected 0x{infuse_id:016X}; "
+                f"eFuse cannot be rewritten{hint}",
             )
 
         await logger.log("info", f"burning Infuse ID 0x{infuse_id:016X} into eFuse (irreversible)")
@@ -85,7 +99,7 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         readback = (await efuse.read_state(logger)).infuse_id(efuse.layout)
         if readback != infuse_id:
             raise EfuseError(f"eFuse readback 0x{readback:016X} does not match burned Infuse ID 0x{infuse_id:016X}")
-        context.set_output(settings.name, "efuse.infuse_id", "burned")
+        context.set_output(settings.name, "efuse.status", "burned")
 
     async def _infuse_id(self, hardware_id: str, programmer: object, context: StageContext) -> str:
         if self._settings.provisioning_source == "id_pool":
@@ -93,6 +107,8 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
                 allocate_variables, self._station_settings, context.dut_id,
                 (INFUSE_ID_KEY,), self._settings.record_version,
             )
+            # store_reservation publishes provisioning.infuse_id exactly as reserved;
+            # commit_variables compares against it, so it must not be reformatted.
             store_reservation(context, self._settings.name, reservation)
             values = reservation.values
         else:
@@ -100,6 +116,8 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         value = values.get(INFUSE_ID_KEY)
         if value is None or not str(value).strip():
             raise InfuseProvisioningError("provisioning response did not include infuse_id")
+        if self._settings.provisioning_source != "id_pool":
+            context.set_output(self._settings.name, f"provisioning.{INFUSE_ID_KEY}", str(value))
         return str(value)
 
 
