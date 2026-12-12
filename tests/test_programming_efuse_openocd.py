@@ -914,22 +914,26 @@ async def test_unusable_id_pool_value_is_never_recorded(monkeypatch: pytest.Monk
 
 # -- sixth review round ------------------------------------------------------
 
-async def test_timeout_kills_helpers_that_outlive_the_launcher(tmp_path: Path) -> None:
+async def test_helper_holding_the_pipes_does_not_turn_success_into_a_timeout(tmp_path: Path) -> None:
     import os
     import sys
+    import time
 
-    from embeint_htf_station.programming.interface import ProgrammingTimeoutError
     from embeint_htf_station.programming.runner import run_command, run_with_timeout
 
     marker = tmp_path / "helper.pid"
-    # The launcher starts a helper that inherits stdout, records its pid and exits at once.
+    # The launcher starts a helper that inherits stdout, records its pid and exits 0 at once.
     script = (
         "import subprocess, sys\n"
         "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"open({str(marker)!r}, 'w').write(str(helper.pid))\n"
+        "print('programmed', flush=True)\n"
     )
-    with pytest.raises(ProgrammingTimeoutError):
-        await run_with_timeout(run_command, (sys.executable, "-c", script), Logger(), 1.0)
+    logger = Logger()
+    started = time.monotonic()
+    output = await run_with_timeout(run_command, (sys.executable, "-c", script), logger, 30)
+    assert output.stdout == "programmed" and time.monotonic() - started < 15
+    assert any("left helper processes running" in text for _level, text in logger.entries)
     helper = int(marker.read_text())
     for _ in range(100):
         try:
@@ -1027,3 +1031,33 @@ async def test_helpers_left_after_a_normal_exit_are_stopped(tmp_path: Path) -> N
         os.kill(helper, 9)
         pytest.fail("helper process survived")
     assert any("left helper processes running" in text for _level, text in logger.entries)
+
+
+# -- ninth review round ------------------------------------------------------
+
+async def test_id_pool_mismatch_records_and_publishes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool(monkeypatch, "4660")
+    chip = EfuseChip(block_image(INFUSE_ID, layout_for("esp32s3")))
+    stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
+    context = StageContext("NEW-DUT")
+    assert (await stage.run(Logger(), context)).outcome == "failed"
+    assert context.get_output_value("provisioning.infuse_id") is None and "infuse_id" not in context.reserved_values
+
+
+def test_blhost_precheck_covers_page_padding() -> None:
+    from embeint_htf_station.programming.backends.nxp import BlhostBackend
+
+    programmer = ProgrammerSettings(name="nxp", kind="serial", backend="blhost", port="/dev/ttyACM0",
+                                    target_device="lpc55s69")
+    backend = BlhostBackend(programmer, FakeRunner())
+    with pytest.raises(ProgrammingError, match="overlapping protected region pfr"):
+        backend.check_written_regions([MemoryRegion(0x1010, 0x1018)], [MemoryRegion(0x1000, 0x1004, "pfr")],
+                                      EraseMode.NONE)
+
+
+def test_legacy_nrfutil_helpers_build_commands_without_validating() -> None:
+    from embeint_htf_station.stages.nrfutil import _describe_programmer, _nrfutil_device_command
+
+    simulated = ProgrammerSettings(name="p", kind="simulated", serial_number=5, target_device="stm32l476rg")
+    assert _describe_programmer(simulated) == "using programmer p, kind=simulated, serial=5, target=stm32l476rg"
+    assert _nrfutil_device_command(("reset",), simulated) == ("nrfutil", "device", "reset", "--serial-number", "5")

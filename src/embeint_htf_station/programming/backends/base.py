@@ -33,10 +33,13 @@ class CliBackend:
     #: Backends that write per-segment files parse every image before running.
     requires_segments = False
 
-    def __init__(self, programmer: ProgrammerSettings | None, runner: CommandRunner | None = None) -> None:
+    def __init__(
+        self, programmer: ProgrammerSettings | None, runner: CommandRunner | None = None, *, validate: bool = True,
+    ) -> None:
         self.programmer = programmer
         self._runner = runner or run_command
-        self.validate_settings()
+        if validate:  # validate=False only builds command lines (legacy helpers); nothing runs
+            self.validate_settings()
 
     # -- configuration -------------------------------------------------
     def validate_settings(self) -> None:

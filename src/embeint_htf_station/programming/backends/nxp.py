@@ -68,6 +68,12 @@ class BlhostBackend(CliBackend):
     requires_segments = True
     default_executable = "blhost"
 
+    def check_written_regions(
+        self, regions: Sequence[MemoryRegion], guarded: Sequence[MemoryRegion], erase: EraseMode,
+    ) -> None:
+        # program() writes whole pages, so check what it will really write.
+        super().check_written_regions([region.aligned(self.page_size) for region in regions], guarded, erase)
+
     @property
     def page_size(self) -> int:
         target = (self.programmer.target_device or "").strip().lower() if self.programmer else ""

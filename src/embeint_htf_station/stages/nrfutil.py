@@ -46,16 +46,26 @@ def _resolve_programmer(
     return resolve_programmer(settings, programmers)
 
 
+# The legacy helpers below only build strings, as before: they never validate
+# the programmer (stages do that before anything runs).
+
 def _describe_programmer(programmer: ProgrammerSettings | None) -> str:
-    return NrfutilBackend(programmer).describe()
+    if programmer is None:
+        return "using default nrfutil device selection"
+    parts = [f"using programmer {programmer.name}", f"kind={programmer.kind}"]
+    if programmer.serial_number is not None:
+        parts.append(f"serial={programmer.serial_number}")
+    if programmer.target_device:
+        parts.append(f"target={programmer.target_device}")
+    return ", ".join(parts)
 
 
 def _nrfutil_device_command(args: Sequence[str], programmer: ProgrammerSettings | None) -> tuple[str, ...]:
-    return NrfutilBackend(programmer).device_command(args)
+    return NrfutilBackend(programmer, validate=False).device_command(args)
 
 
 def _nrfutil_program_command(
     firmware_path: Path, settings: StageSettings, programmer: ProgrammerSettings | None,
 ) -> tuple[str, ...]:
-    backend = NrfutilBackend(programmer)
+    backend = NrfutilBackend(programmer, validate=False)
     return backend.program_command(program_request(settings, firmware_path, backend))

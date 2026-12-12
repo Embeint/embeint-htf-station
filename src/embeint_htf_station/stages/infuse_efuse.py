@@ -32,7 +32,7 @@ from embeint_htf_station.programming.backends.espressif import EsptoolBackend
 from embeint_htf_station.programming.interface import ProgrammingError
 from embeint_htf_station.programming.registry import create_backend
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
-from embeint_htf_station.stages.id_pool import IdPoolError, allocate_variables, store_reservation
+from embeint_htf_station.stages.id_pool import IdPoolError, PoolReservation, allocate_variables, store_reservation
 from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningError, InfuseProvisioningStage
 from embeint_htf_station.stages.programming import resolve_programmer
 
@@ -80,10 +80,11 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         if current == 0:
             check_burnable(state, efuse.layout, efuse.chip)  # before reserving or allocating an ID
 
-        raw_id = await self._infuse_id(state.factory_mac, programmer, context)
+        raw_id, reservation = await self._infuse_id(state.factory_mac, programmer, context)
         infuse_id = _parse_infuse_id(raw_id)
 
         if current == infuse_id:
+            self._record(context, reservation)
             self._publish(context, state.factory_mac, raw_id, infuse_id, "already_provisioned")
             await logger.log("info", f"Infuse ID 0x{infuse_id:016X} already burned; nothing to do")
             return
@@ -98,6 +99,9 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
                 f"eFuse cannot be rewritten{hint}",
             )
 
+        # Record the reservation before the irreversible burn, so a failed burn
+        # still leaves it in the run for reconciliation; a mismatch above never does.
+        self._record(context, reservation)
         await logger.log("info", f"burning Infuse ID 0x{infuse_id:016X} into eFuse (irreversible)")
         await efuse.burn_infuse_id(infuse_id, logger)
         readback = (await efuse.read_state(logger)).infuse_id(efuse.layout)
@@ -106,7 +110,7 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         self._publish(context, state.factory_mac, raw_id, infuse_id, "burned")
 
     def _publish(self, context: StageContext, mac: str, raw_id: str, infuse_id: int, status: str) -> None:
-        """Outputs only once the chip holds the ID (the ID pool path publishes its reservation earlier)."""
+        """Outputs only once the chip holds the ID (the ID pool reservation is recorded just before burning)."""
         name = self._settings.name
         if self._settings.provisioning_source != "id_pool":
             context.set_output(name, f"provisioning.{INFUSE_ID_KEY}", raw_id)
@@ -114,17 +118,21 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         context.set_output(name, "efuse.infuse_id", f"0x{infuse_id:016X}")
         context.set_output(name, "efuse.status", status)
 
-    async def _infuse_id(self, hardware_id: str, programmer: object, context: StageContext) -> str:
+    def _record(self, context: StageContext, reservation: PoolReservation | None) -> None:
+        # store_reservation publishes provisioning.infuse_id exactly as reserved;
+        # commit_variables compares against it, so it must not be reformatted.
+        if reservation is not None:
+            store_reservation(context, self._settings.name, reservation)
+
+    async def _infuse_id(
+        self, hardware_id: str, programmer: object, context: StageContext,
+    ) -> tuple[str, PoolReservation | None]:
+        reservation = None
         if self._settings.provisioning_source == "id_pool":
             reservation = await asyncio.to_thread(
                 allocate_variables, self._station_settings, context.dut_id,
                 (INFUSE_ID_KEY,), self._settings.record_version,
             )
-            # Never record a value that can never be burned.
-            _parse_infuse_id(str(reservation.values.get(INFUSE_ID_KEY, "")))
-            # store_reservation publishes provisioning.infuse_id exactly as reserved;
-            # commit_variables compares against it, so it must not be reformatted.
-            store_reservation(context, self._settings.name, reservation)
             values = reservation.values
         else:
             # The Infuse API client is synchronous; keep it off the event loop.
@@ -134,7 +142,7 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         value = values.get(INFUSE_ID_KEY)
         if value is None or not str(value).strip():
             raise InfuseProvisioningError("provisioning response did not include infuse_id")
-        return str(value)
+        return str(value), reservation
 
 
 def _normalize(value: object) -> str:

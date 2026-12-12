@@ -10,6 +10,7 @@ import asyncio
 import os
 import signal
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
 
 from embeint_htf_station.programming.interface import CommandOutput, ProgrammingError, ProgrammingTimeoutError
 from embeint_htf_station.stages.base import StageLogger
@@ -21,6 +22,9 @@ MAX_CAPTURED_OUTPUT = 256 * 1024
 #: Longest logged line. Progress bars redraw with ``\r`` and may never send ``\n``.
 MAX_LINE = 8 * 1024
 READ_CHUNK = 64 * 1024
+#: After the tool exits, how long its output may take to drain. A helper that
+#: inherited the pipes and keeps them open is stopped after this.
+DRAIN_SECONDS = 1.0
 TERMINATE_GRACE_SECONDS = 5.0
 
 
@@ -65,26 +69,53 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
                 pending = _last_redraw(pending)[-MAX_LINE:]  # bounded memory without a newline
         await emit(pending, level, capture)
 
+    tool = os.path.basename(args[0])
     readers = [asyncio.create_task(stream(process.stdout, "info", True)),
                asyncio.create_task(stream(process.stderr, "warning", False))]
+    waiter = asyncio.create_task(_exited(process))
     try:
-        await asyncio.gather(*readers)
-        exit_code = await process.wait()
+        # Wait for the tool itself, not for end of output: a helper that inherited
+        # the pipes would otherwise make a finished command look hung.
+        pending: set[asyncio.Task[Any]] = {waiter, *readers}
+        while not waiter.done():
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task is not waiter:
+                    task.result()  # a reader failure stops the tool below
+        exit_code = waiter.result()
+        _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
+        if draining or (_HAS_GROUPS and _group_alive(process)):
+            # The tool exited but left helpers in its group (they may hold the probe).
+            await logger.log("warning", f"{tool} left helper processes running; stopping them")
+            await terminate_process(process)
+            _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
+            for reader in draining:
+                reader.cancel()
+        for result in await asyncio.gather(*readers, return_exceptions=True):
+            if isinstance(result, Exception):
+                raise result
     except BaseException:
         # Cancellation, timeout or any streaming/logging failure: never leave the
         # tool running and holding the probe, nor a reader logging after return.
-        for reader in readers:
-            reader.cancel()
+        for task in (*readers, waiter):
+            task.cancel()
         await terminate_process(process)
-        await asyncio.gather(*readers, return_exceptions=True)
+        await asyncio.gather(*readers, waiter, return_exceptions=True)
         raise
-    if _HAS_GROUPS and _group_alive(process):
-        # The tool exited but left helpers in its group (they may hold the probe).
-        await logger.log("warning", f"{os.path.basename(args[0])} left helper processes running; stopping them")
-        await terminate_process(process)
     if exit_code != 0:
-        raise CommandFailedError(os.path.basename(args[0]), exit_code)
+        raise CommandFailedError(tool, exit_code)
     return CommandOutput("\n".join(captured))
+
+
+async def _exited(process: asyncio.subprocess.Process) -> int:
+    """Exit status of the tool itself.
+
+    ``Process.wait()`` only returns once the tool's pipes are closed too, which
+    never happens while a helper holds them; ``returncode`` is set at exit.
+    """
+    while process.returncode is None:
+        await asyncio.sleep(0.05)
+    return process.returncode
 
 
 def _last_redraw(raw: bytes) -> bytes:
