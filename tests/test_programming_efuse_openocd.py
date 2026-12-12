@@ -1402,3 +1402,37 @@ def test_register_backend_errors_are_programming_errors(monkeypatch: pytest.Monk
     registry.register_backend("mytool", lambda p, r: None)  # type: ignore[arg-type,return-value]
     with pytest.raises(ProgrammingError, match="conflict with registered backends: 'mytool'"):
         registry.available_backends({"mytool": lambda p, r: None})  # type: ignore[dict-item]
+
+
+# -- seventeenth review round ------------------------------------------------
+
+async def test_terminate_is_bounded_even_if_sigkill_cannot_end_the_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import time
+
+    from embeint_htf_station.programming import runner
+
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)",
+                                                   start_new_session=True)
+    monkeypatch.setattr(runner, "TERMINATE_GRACE_SECONDS", 0.2)
+    monkeypatch.setattr(runner, "_signal_group", lambda *_args: None)  # signals have no effect (stuck in I/O)
+    started = time.monotonic()
+    await runner.terminate_process(process)
+    assert time.monotonic() - started < 2
+    process.kill()
+    await process.wait()
+
+
+async def test_reader_cancelled_by_the_log_sink_is_a_programming_error() -> None:
+    import sys
+
+    from embeint_htf_station.programming.runner import run_command
+
+    class ClosingLogger(Logger):
+        async def log(self, level: str, message: str) -> None:
+            if message.startswith("running:"):
+                return
+            raise asyncio.CancelledError  # the log sink's own task was shut down
+
+    with pytest.raises(ProgrammingError, match="output was cancelled"):
+        await run_command((sys.executable, "-c", "print('hello', flush=True); import time; time.sleep(5)"), ClosingLogger())

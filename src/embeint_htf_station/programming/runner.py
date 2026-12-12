@@ -122,8 +122,11 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
         while not waiter.done():
             done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
-                if task is not waiter:
-                    task.result()  # a reader failure stops the tool below
+                if task is waiter:
+                    continue
+                if task.cancelled():  # cancelled from inside the log sink, not by this run
+                    raise ProgrammingError(f"reading {tool} output was cancelled")
+                task.result()  # a reader failure stops the tool below
         exit_code = waiter.result()
         await _finish_output(process, readers, activity, logger, tool)
     except BaseException:
@@ -215,11 +218,20 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
     deadline = loop.time() + TERMINATE_GRACE_SECONDS
     while loop.time() < deadline:
         if not _group_alive(process):
-            await _exited(process)
+            await _exit_within(process, TERMINATE_GRACE_SECONDS)
             return
         await asyncio.sleep(_POLL_SECONDS)
     _signal_group(process, signal.SIGKILL)
-    await _exited(process)
+    # A process stuck in uninterruptible I/O (a wedged USB probe) may not exit
+    # even after SIGKILL; never let that hang the stage.
+    await _exit_within(process, TERMINATE_GRACE_SECONDS)
+
+
+async def _exit_within(process: asyncio.subprocess.Process, seconds: float) -> None:
+    try:
+        await asyncio.wait_for(_exited(process), timeout=seconds)
+    except TimeoutError:
+        pass
 
 
 async def _stop_tool_only(process: asyncio.subprocess.Process) -> None:
