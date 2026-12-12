@@ -40,6 +40,11 @@ READ_CHUNK = 64 * 1024
 #: After the tool exits, output idle this long (nothing read, nothing being
 #: logged) with no helpers left in the group means a detached helper holds it.
 IDLE_OUTPUT_SECONDS = 1.0
+#: A finished tool can leave at most a pipe buffer per stream unread (64 KiB by
+#: default). Reading more than this after it exited proves another writer.
+FOREIGN_OUTPUT_BYTES = 1024 * 1024
+#: Last-resort bound on reading output after the tool exited.
+POST_EXIT_LIMIT_SECONDS = 120.0
 TERMINATE_GRACE_SECONDS = 5.0
 _POLL_SECONDS = 0.05
 
@@ -57,9 +62,11 @@ class _Activity:
     def __init__(self) -> None:
         self.last = asyncio.get_running_loop().time()
         self.busy = 0
+        self.bytes_read = 0
 
-    def touch(self) -> None:
+    def touch(self, size: int = 0) -> None:
         self.last = asyncio.get_running_loop().time()
+        self.bytes_read += size
 
     def idle_for(self) -> float:
         return 0.0 if self.busy else asyncio.get_running_loop().time() - self.last
@@ -98,7 +105,7 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
             return
         pending = b""
         while chunk := await reader.read(READ_CHUNK):
-            activity.touch()
+            activity.touch(len(chunk))
             *lines, pending = (pending + chunk).split(b"\n")
             for line in lines:
                 await emit(line, level, capture)
@@ -141,6 +148,8 @@ async def _finish_output(
 ) -> None:
     """After the tool exited: stop its helpers and log the rest of its output."""
     helpers_stopped = False
+    loop = asyncio.get_running_loop()
+    exited_at, read_at_exit = loop.time(), activity.bytes_read
     while True:
         _, pending = await asyncio.wait(readers, timeout=IDLE_OUTPUT_SECONDS)
         if not pending:
@@ -151,9 +160,11 @@ async def _finish_output(
             await terminate_process(process)
             helpers_stopped = True
             continue
-        if activity.idle_for() >= IDLE_OUTPUT_SECONDS:
-            # Nothing to read and nothing being logged, yet the pipes are open: a
-            # helper outside the group holds them. The tool's own output is done.
+        foreign = activity.bytes_read - read_at_exit > FOREIGN_OUTPUT_BYTES
+        if (activity.idle_for() >= IDLE_OUTPUT_SECONDS or foreign
+                or loop.time() - exited_at >= POST_EXIT_LIMIT_SECONDS):
+            # The pipes are open but idle, or still written to by someone else:
+            # a helper outside the group holds them. The tool's own output is done.
             await logger.log("warning", f"{tool} exited but a detached process keeps its output open; "
                                         "stopped reading")
             for reader in pending:
@@ -199,7 +210,19 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
                 await _exited(process)
         return
     if not _group_alive(process):
-        await _exited(process)  # tool gone (or going) and no helpers: nothing to signal
+        if process.returncode is not None:
+            return  # tool gone and no helpers: nothing to signal
+        # The group cannot be signalled (setuid/sudo wrapper, or the tool moved to
+        # another group): stop the tool itself, still bounded.
+        process.terminate()
+        try:
+            await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
+        except TimeoutError:
+            process.kill()
+            try:
+                await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
+            except TimeoutError:
+                pass  # cannot be stopped from here (e.g. root-owned); do not hang the stage
         return
     _signal_group(process, signal.SIGTERM)
     loop = asyncio.get_running_loop()

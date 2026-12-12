@@ -15,9 +15,10 @@ banks such as STM32 ``.otp`` or Nordic ``.uicr`` are never erased; erasing OTP
 fails and UICR is not generic flash. A target script without a ``*.flash`` bank
 makes the erase fail before anything is erased.
 
-``reset_after: true`` ends with ``reset run``. Otherwise the core, halted by
-``reset init`` for flashing, is resumed without another reset so the device
-is not left halted after OpenOCD exits.
+``reset_after: true`` ends with ``reset run``. Otherwise the core stays halted
+as ``reset init`` left it for flashing: resuming would continue from the entry
+point the *previous* image's vector table supplied, so the new image is only
+started by a reset (``reset_after: true`` or a later ``mcu_reset``).
 
 The probe is selected with ``adapter serial`` (required). The MCU is described
 by an OpenOCD target script given as ``target_config`` (e.g.
@@ -149,7 +150,8 @@ class OpenOcdBackend(CliBackend):
                      else f"flash write_image {image}")
         if request.verify:
             steps.append(f"verify_image {image}")
-        steps.append("reset run" if request.reset_after else "resume")
+        if request.reset_after:
+            steps.append("reset run")  # otherwise stay halted; see the module docstring
         return self.command(*steps)
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:

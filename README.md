@@ -240,7 +240,7 @@ command runs):
 | verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare | ✓ `verify_image` |
 | standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` | ✓ every main flash bank (`*.flash`) |
 | recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — | — (target-specific in OpenOCD) |
-| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` (without `reset_after`, the core halted for flashing is resumed) |
+| reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` (without `reset_after`, the core stays halted after flashing; a reset starts the new image) |
 | read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` | ✓ `dump_image` |
 | factory identity (`hardware_id`, no address) | Nordic address table | — | ✓ factory MAC (`espefuse summary`) | — | — |
 | image formats | `.hex`, `.zip` | `.hex`, `.bin`+`load_address`, `.elf`, `.srec`, `.s19` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address` | `.hex`, `.bin`+`load_address`, `.elf`, `.s19` |

@@ -290,7 +290,7 @@ async def test_openocd_program_never_uses_erasing_program_helper(erase, steps) -
     await OpenOcdBackend(OPENOCD, runner).program(ProgramRequest(Path("/fw/app.hex"), erase), Logger())
     tcl = runner.commands[0][len(PREFIX):]
     assert runner.commands[0][:len(PREFIX)] == PREFIX
-    assert tcl == tuple(item for step in ("reset init", *steps, "verify_image {/fw/app.hex} 0 ihex", "resume",
+    assert tcl == tuple(item for step in ("reset init", *steps, "verify_image {/fw/app.hex} 0 ihex",
                                           "shutdown") for item in ("-c", step))
     assert not any(item.startswith("program ") for item in runner.commands[0])
 
@@ -1220,3 +1220,50 @@ async def test_empty_group_is_never_signalled_again(monkeypatch: pytest.MonkeyPa
     await runner.terminate_process(process)
     runner._signal_group(process, signal.SIGTERM)
     assert calls == [(process.pid, 0)]
+
+
+# -- fourteenth review round -------------------------------------------------
+
+async def test_chatty_detached_helper_cannot_hold_a_finished_command(tmp_path: Path) -> None:
+    import os
+    import sys
+    import time
+
+    from embeint_htf_station.programming.runner import run_command
+
+    marker = tmp_path / "daemon.pid"
+    chatty = "import sys, time\nwhile True:\n    sys.stdout.write('log ' * 4096 + '\\n'); sys.stdout.flush(); time.sleep(0.01)"
+    script = (
+        "import subprocess, sys\n"
+        f"d = subprocess.Popen([sys.executable, '-c', {chatty!r}], start_new_session=True)\n"
+        f"open({str(marker)!r}, 'w').write(str(d.pid))\n"
+    )
+    logger = Logger()
+    started = time.monotonic()
+    try:
+        await run_command((sys.executable, "-c", script), logger)
+        assert time.monotonic() - started < 30
+        assert any("detached process keeps its output open" in text for _level, text in logger.entries)
+    finally:
+        os.kill(int(marker.read_text()), 9)
+
+
+async def test_terminate_falls_back_when_the_group_cannot_be_signalled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import time
+
+    from embeint_htf_station.programming import runner
+
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)",
+                                                   start_new_session=True)
+    monkeypatch.setattr(runner, "_group_alive", lambda _process: False)  # e.g. a root-owned sudo wrapper
+    started = time.monotonic()
+    await runner.terminate_process(process)
+    assert process.returncode is not None and time.monotonic() - started < 6
+
+
+async def test_openocd_without_reset_after_leaves_the_new_image_halted() -> None:
+    runner = FakeRunner()
+    await OpenOcdBackend(OPENOCD, runner).program(ProgramRequest(Path("/fw/app.hex"), verify=False), Logger())
+    tcl = runner.commands[0][len(PREFIX):]
+    assert "resume" not in tcl and "reset run" not in tcl and tcl[-1] == "shutdown"
