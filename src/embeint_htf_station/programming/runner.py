@@ -25,8 +25,9 @@ READ_CHUNK = 64 * 1024
 #: After the tool exits, how long its output may take to drain. A helper that
 #: inherited the pipes and keeps them open is stopped after this.
 DRAIN_SECONDS = 1.0
-#: Without process groups (Windows) helpers cannot be detected; bound the drain.
-NO_GROUP_DRAIN_SECONDS = 30.0
+#: Upper bound for logging the rest of a finished tool's output. Reached only
+#: when a helper outside the process group (daemonized) keeps the pipes open.
+OUTPUT_DRAIN_LIMIT_SECONDS = 60.0
 TERMINATE_GRACE_SECONDS = 5.0
 
 
@@ -95,12 +96,14 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
         elif draining:
             # Nothing else in the group holds the pipes: output is still being
             # logged, so read all of it (the tool's timeout still applies).
-            _, draining = await asyncio.wait(readers, timeout=None if _HAS_GROUPS else NO_GROUP_DRAIN_SECONDS)
+            _, draining = await asyncio.wait(readers, timeout=OUTPUT_DRAIN_LIMIT_SECONDS)
         if draining:
             for reader in draining:
                 reader.cancel()
             await asyncio.gather(*draining, return_exceptions=True)
-            raise ProgrammingError(f"{tool} exited but its output never ended; output is incomplete")
+            raise ProgrammingError(
+                f"{tool} exited, but its output stayed open (a detached helper process?); output is incomplete",
+            )
         for reader in readers:
             reader.result()  # raise a reader's logging/streaming failure
     except BaseException:
@@ -167,7 +170,9 @@ _HAS_GROUPS = hasattr(os, "killpg") and hasattr(signal, "SIGKILL")
 def _group_alive(process: asyncio.subprocess.Process) -> bool:
     try:
         os.killpg(process.pid, 0)
-    except (ProcessLookupError, PermissionError, OSError):
+    except PermissionError:
+        return True  # members exist; signalling them may still fail, which is handled
+    except (ProcessLookupError, OSError):
         return False
     return True
 

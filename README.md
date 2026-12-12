@@ -303,8 +303,11 @@ with the gap filled with erased `0xFF`. blhost writes whole flash pages (512
 bytes on LPC55Sxx, 128 bytes on MCX N; bench-check), padded with `0xFF`,
 because those parts program each page once per erase. The protection check
 covers the fill and padding. esptool uses 4 KiB sectors. blhost queries the sector size (`get-property 5`)
-unless `flash_sector_size` is set. nrfutil, STM32CubeProgrammer and OpenOCD
-choose erase pages themselves. Unless the programmer sets `flash_sector_size`,
+unless `flash_sector_size` is set. The check `infuse_provisioning` runs before
+reserving IDs cannot query the device, so set `flash_sector_size` on blhost
+programmers used with `touched_ranges` provisioning (otherwise it assumes the
+conservative unit below and may refuse writes the device would allow).
+nrfutil, STM32CubeProgrammer and OpenOCD choose erase pages themselves. Unless the programmer sets `flash_sector_size`,
 the check assumes a conservative 256 KiB erase unit, which is at least the
 largest sector of the supported families. On parts with mixed sector sizes
 (for example STM32F4/F7), set `flash_sector_size` to the **largest** sector near

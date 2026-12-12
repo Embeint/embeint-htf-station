@@ -87,4 +87,7 @@ def _nrfutil_program_command(
     firmware_path: Path, settings: StageSettings, programmer: ProgrammerSettings | None,
 ) -> tuple[str, ...]:
     backend = NrfutilBackend(programmer, validate=False)
-    return backend.program_command(program_request(settings, firmware_path, backend))
+    try:
+        return backend.program_command(program_request(settings, firmware_path, backend))
+    except ProgrammingError as exc:
+        raise NrfutilError(str(exc)) from exc

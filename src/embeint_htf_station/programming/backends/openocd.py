@@ -26,6 +26,7 @@ used. Device recovery/unlock is target-specific in OpenOCD and not offered.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -94,6 +95,12 @@ class OpenOcdBackend(CliBackend):
         super().validate_settings()
         if self.programmer.serial_number in (None, ""):
             raise ProgrammingError("backend openocd requires the probe serial_number (adapter serial)")
+        if not re.fullmatch(r"[A-Za-z0-9._:-]+", str(self.programmer.serial_number)):
+            # It is passed inside a Tcl command; never let it split or evaluate.
+            raise ProgrammingError(
+                f"probe serial_number {self.programmer.serial_number!r} contains characters OpenOCD's Tcl would "
+                "interpret; only letters, digits and . _ : - are accepted",
+            )
         if not self.programmer.target_config:
             raise ProgrammingError("backend openocd requires target_config (e.g. target/stm32f4x.cfg)")
         transport = (self.programmer.transport or "swd").lower()

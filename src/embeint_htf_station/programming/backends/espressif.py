@@ -147,4 +147,8 @@ class EsptoolBackend(CliBackend):
         from embeint_htf_station.programming.backends.esp_efuse import espefuse_args, parse_factory_mac, summary_json
 
         output = await self._run((*espefuse_args(self), "summary", "--format", "json"), logger)
-        return parse_factory_mac(summary_json(output.stdout))
+        mac = parse_factory_mac(summary_json(output.stdout))
+        # espefuse (5.x) has --before but no --after: it leaves the chip in the
+        # ROM bootloader, so restart it into its firmware.
+        await self.reset(logger)
+        return mac

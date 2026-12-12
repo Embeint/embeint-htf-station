@@ -87,6 +87,7 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             self._record(context, reservation)
             self._publish(context, state.factory_mac, raw_id, infuse_id, "already_provisioned")
             await logger.log("info", f"Infuse ID 0x{infuse_id:016X} already burned; nothing to do")
+            await backend.reset(logger)  # espefuse leaves the chip in the ROM bootloader
             return
         if current != 0:
             hint = (
@@ -108,6 +109,7 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         if readback != infuse_id:
             raise EfuseError(f"eFuse readback 0x{readback:016X} does not match burned Infuse ID 0x{infuse_id:016X}")
         self._publish(context, state.factory_mac, raw_id, infuse_id, "burned")
+        await backend.reset(logger)  # espefuse leaves the chip in the ROM bootloader
 
     def _publish(self, context: StageContext, mac: str, raw_id: str, infuse_id: int, status: str) -> None:
         """Outputs only once the chip holds the ID (the ID pool reservation is recorded just before burning)."""

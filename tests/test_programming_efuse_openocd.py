@@ -56,6 +56,7 @@ class EfuseChip:
         self.summary_args = summary_args
         self.burned: list[bytes] = []
         self.corrupt_readback = False
+        self.resets = 0
 
     def __call__(self, command: tuple[str, ...]) -> CommandOutput | None:
         if "burn-block-data" in command:
@@ -67,6 +68,9 @@ class EfuseChip:
             return CommandOutput("BURN BLOCK3  - OK (write block == read block)")
         if "summary" in command:
             return summary(self.block, **self.summary_args)
+        if command[-1] == "read-mac" and command[0] == "esptool":
+            self.resets += 1  # esptool --after hard-reset read-mac restarts the chip
+            return None
         raise AssertionError(f"unexpected command {command}")
 
 
@@ -1094,3 +1098,32 @@ async def test_legacy_nrfutil_helpers_keep_raising_nrfutil_error() -> None:
         _resolve_programmer(settings, {"st": ProgrammerSettings(name="st", kind="stlink")})
     with pytest.raises(NrfutilError, match="unknown programmer"):
         _resolve_programmer(settings, {})
+
+
+# -- eleventh review round ---------------------------------------------------
+
+async def test_espefuse_reads_and_burns_end_with_a_reset_into_firmware() -> None:
+    chip = EfuseChip()
+    runner = FakeRunner(respond=chip)
+    stage = HardwareIdStage(StageSettings(name="Read MAC", kind="hardware_id", programmer="esp"), {"esp": ESP_S3},
+                            runner)
+    assert (await stage.run(Logger(), StageContext("DUT"))).outcome == "passed"
+    assert runner.commands[-1][-3:] == ("--after", "hard-reset", "read-mac") and chip.resets == 1
+
+    burn_stage, burn_runner = efuse_stage(chip)
+    assert (await burn_stage.run(Logger(), context_with_hardware_id())).outcome == "passed"
+    assert burn_runner.commands[-1][-1] == "read-mac" and chip.resets == 2
+
+
+@pytest.mark.parametrize("serial", ["ABC 123", "X; flash erase_sector 0 0 last", "[exit]", "$x"])
+def test_openocd_rejects_serials_tcl_would_interpret(serial: str) -> None:
+    with pytest.raises(ProgrammingError, match="characters OpenOCD's Tcl would interpret"):
+        OpenOcdBackend(OPENOCD.model_copy(update={"serial_number": serial}), FakeRunner())
+
+
+def test_legacy_program_command_raises_nrfutil_error_for_conflicting_erase() -> None:
+    from embeint_htf_station.stages.nrfutil import NrfutilError, _nrfutil_program_command
+
+    settings = StageSettings(name="f", erase_mode="all", chip_erase_mode="ERASE_RANGES_TOUCHED_BY_FIRMWARE")
+    with pytest.raises(NrfutilError):
+        _nrfutil_program_command(Path("/fw/app.hex"), settings, None)
