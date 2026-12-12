@@ -1521,3 +1521,41 @@ async def test_ctrl_ap_protection_error_names_the_nordic_setting() -> None:
                              protected_regions=(MemoryRegion(0x10001000, 0x10001008, "id"),))
     with pytest.raises(ProgrammingError, match="chip_erase_mode ERASE_CTRL_AP would erase protected regions"):
         await NrfutilBackend(ProgrammerSettings(name="j", kind="jlink"), FakeRunner()).program(request, Logger())
+
+
+# -- twentieth review round --------------------------------------------------
+
+def test_rtt_capture_uses_the_programmers_interface_and_speed() -> None:
+    from embeint_htf_station.stages.infuse_validation import JLinkRttClientTransport
+
+    programmer = ProgrammerSettings(name="j", kind="jlink", target_device="nrf54l15_m33", transport="jtag",
+                                    speed_khz=1000)
+    transport = JLinkRttClientTransport(
+        StageSettings(name="v", kind="infuse_validation_rtt", programmer="j"), {"j": programmer})
+    command = transport.jlink_command()
+    assert command[command.index("-if") + 1] == "JTAG" and command[command.index("-speed") + 1] == "1000"
+
+
+def test_connect_under_reset_is_rejected_where_it_is_not_implemented() -> None:
+    from embeint_htf_station.programming.backends.stm32 import Stm32CubeProgrammerBackend
+
+    with pytest.raises(ProgrammingError, match="does not implement connect_under_reset"):
+        OpenOcdBackend(OPENOCD.model_copy(update={"connect_under_reset": True}), FakeRunner())
+    Stm32CubeProgrammerBackend(ProgrammerSettings(name="st", kind="stlink", backend="stm32cubeprogrammer",
+                                                  serial_number="066D", target_device="stm32f407vg",
+                                                  connect_under_reset=True), FakeRunner())
+
+
+def test_bad_protected_region_names_its_index() -> None:
+    from embeint_htf_station.config import ConfigError, parse_stage_settings_from_yaml_text
+
+    text = """
+stages:
+  - name: flash
+    kind: firmware_flash
+    protected_regions:
+      - {name: nvs, address: 0x9000, size: 0x6000}
+      - {name: otp, address: zz, size: 16}
+"""
+    with pytest.raises(ConfigError, match=r"protected_regions\[2\]: address"):
+        parse_stage_settings_from_yaml_text(text)

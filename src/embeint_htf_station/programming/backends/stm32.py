@@ -57,6 +57,7 @@ CAPABILITIES = Capabilities(
 class Stm32CubeProgrammerBackend(CliBackend):
     name = "stm32cubeprogrammer"
     capabilities = CAPABILITIES
+    supports_connect_under_reset = True  # mode=UR
     default_executable = "STM32_Programmer_CLI"
 
     def validate_settings(self) -> None:

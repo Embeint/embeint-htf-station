@@ -261,9 +261,9 @@ class JLinkRttClientTransport:
             "-device",
             target,
             "-if",
-            "SWD",
+            ((programmer.transport if programmer else None) or "SWD").upper(),  # as the hardware_id read
             "-speed",
-            "4000",
+            str((programmer.speed_khz if programmer else None) or 4000),
             "-autoconnect",
             "1",
             "-RTTTelnetPort",

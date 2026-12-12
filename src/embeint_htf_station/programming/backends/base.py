@@ -32,6 +32,8 @@ class CliBackend:
     default_executable = ""
     #: Backends that write per-segment files parse every image before running.
     requires_segments = False
+    #: Backends that implement programmer connect_under_reset (others reject it).
+    supports_connect_under_reset = False
 
     def __init__(
         self, programmer: ProgrammerSettings | None, runner: CommandRunner | None = None, *, validate: bool = True,
@@ -46,6 +48,11 @@ class CliBackend:
         """Reject incomplete probe/target selection before any tool runs."""
         if self.programmer is None:
             return
+        if self.programmer.connect_under_reset and not self.supports_connect_under_reset:
+            raise ProgrammingError(
+                f"backend {self.name} does not implement connect_under_reset; remove it from programmer "
+                f"{self.programmer.name}",
+            )
         kind = self.programmer.kind.strip().lower()
         if kind not in self.capabilities.probe_kinds:
             kinds = ", ".join(sorted(self.capabilities.probe_kinds))

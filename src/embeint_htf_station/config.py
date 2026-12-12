@@ -646,7 +646,12 @@ def _protected_regions(value: Any) -> tuple[ProtectedRegionSettings, ...]:
     for index, raw in enumerate(value, start=1):
         if not isinstance(raw, dict):
             raise ConfigError(f"Config protected region {index} must be a mapping")
-        regions.append(ProtectedRegionSettings.model_validate(raw))
+        try:
+            regions.append(ProtectedRegionSettings.model_validate(raw))
+        except ValidationError as exc:
+            details = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                                for error in exc.errors(include_input=False, include_url=False))
+            raise ConfigError(f"protected_regions[{index}]: {details}") from None
     return tuple(regions)
 
 

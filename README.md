@@ -352,7 +352,7 @@ programmers:
     serial_number: 066DFF555654725187123456   # ST-LINK serial, required
     target_device: stm32l476rg
     speed_khz: 4000                            # optional
-    connect_under_reset: true                  # optional, mode=UR
+    connect_under_reset: true                  # optional, mode=UR (STM32 only; other backends reject it)
   - name: esp_right
     kind: serial
     backend: esptool
