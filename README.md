@@ -272,7 +272,10 @@ each MCU family before production use. In particular:
   main flash), so STM32 `.otp` and Nordic `.uicr` banks are skipped. A script
   with no `*.flash` bank (for example `stm32h7x.cfg`, `bank1.cm7`) makes the
   erase fail before anything is erased. The erase script was run in `tclsh`
-  against the `flash list` format, not in OpenOCD's Jim Tcl.
+  against the `flash list` format, not in OpenOCD's Jim Tcl. `speed_khz` is
+  applied after the target script and again after `reset init`, because
+  target scripts set their own adapter speed in both places; confirm the
+  effective speed in the OpenOCD log.
 
 ### Erase policy across backends
 

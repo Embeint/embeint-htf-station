@@ -90,7 +90,7 @@ class InfuseProvisioningStage:
                 store_reservation(context, self._settings.name, reservation)
                 provisioning_values = reservation.values
             else:
-                provisioning_values = self._resolve_infuse_values(programmer, hardware_id)
+                provisioning_values = await asyncio.to_thread(self._resolve_infuse_values, programmer, hardware_id)
             for key, value in provisioning_values.items():
                 context.set_output(self._settings.name, f"provisioning.{key}", value)
 

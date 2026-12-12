@@ -18,6 +18,9 @@ CommandRunner = Callable[[Sequence[str], StageLogger], Awaitable[CommandOutput |
 
 #: Captured stdout is bounded; long tool logs are still streamed to the stage log.
 MAX_CAPTURED_OUTPUT = 256 * 1024
+#: Longest logged line. Progress bars redraw with ``\r`` and may never send ``\n``.
+MAX_LINE = 8 * 1024
+READ_CHUNK = 64 * 1024
 TERMINATE_GRACE_SECONDS = 5.0
 
 
@@ -39,21 +42,35 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
     captured: list[str] = []
     size = 0
 
-    async def stream(reader: asyncio.StreamReader | None, level: str, capture: bool) -> None:
+    async def emit(raw: bytes, level: str, capture: bool) -> None:
         nonlocal size
+        # A carriage return redraws the line: keep only its final state.
+        text = raw.rsplit(b"\r", 1)[-1][-MAX_LINE:].decode("utf-8", errors="replace").rstrip()
+        if not text:
+            return
+        await logger.log(level, text)
+        if capture and size < MAX_CAPTURED_OUTPUT:
+            captured.append(text)
+            size += len(text) + 1
+
+    async def stream(reader: asyncio.StreamReader | None, level: str, capture: bool) -> None:
         if reader is None:
             return
-        while line := await reader.readline():
-            text = line.decode("utf-8", errors="replace").rstrip()
-            await logger.log(level, text)
-            if capture and size < MAX_CAPTURED_OUTPUT:
-                captured.append(text)
-                size += len(text) + 1
+        pending = b""
+        while chunk := await reader.read(READ_CHUNK):
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                await emit(line, level, capture)
+            if len(pending) > MAX_LINE:
+                pending = pending.rsplit(b"\r", 1)[-1][-MAX_LINE:]  # bounded memory without a newline
+        await emit(pending, level, capture)
 
     try:
         await asyncio.gather(stream(process.stdout, "info", True), stream(process.stderr, "warning", False))
         exit_code = await process.wait()
-    except asyncio.CancelledError:
+    except BaseException:
+        # Cancellation, timeout or any streaming/logging failure: never leave the
+        # tool running and holding the probe.
         await terminate_process(process)
         raise
     if exit_code != 0:

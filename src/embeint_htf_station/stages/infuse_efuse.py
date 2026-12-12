@@ -80,17 +80,17 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         if current == 0:
             check_burnable(state, efuse.layout, efuse.chip)  # before reserving or allocating an ID
 
-        infuse_id = _parse_infuse_id(await self._infuse_id(state.factory_mac, programmer, context))
-        context.set_output(settings.name, "hardware_id", state.factory_mac)
-        context.set_output(settings.name, "efuse.infuse_id", f"0x{infuse_id:016X}")
+        raw_id = await self._infuse_id(state.factory_mac, programmer, context)
+        infuse_id = _parse_infuse_id(raw_id)
 
         if current == infuse_id:
-            context.set_output(settings.name, "efuse.status", "already_provisioned")
+            self._publish(context, state.factory_mac, raw_id, infuse_id, "already_provisioned")
             await logger.log("info", f"Infuse ID 0x{infuse_id:016X} already burned; nothing to do")
             return
         if current != 0:
             hint = (
-                " (the ID pool claims rows per DUT ID; rerun with the DUT ID used when it was burned)"
+                f" (the ID pool claimed that row for DUT ID {context.dut_id}, which differs from the DUT ID used "
+                "when this board was burned; reconcile the row and rerun with the original DUT ID)"
                 if settings.provisioning_source == "id_pool" else ""
             )
             raise EfuseError(
@@ -103,7 +103,16 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         readback = (await efuse.read_state(logger)).infuse_id(efuse.layout)
         if readback != infuse_id:
             raise EfuseError(f"eFuse readback 0x{readback:016X} does not match burned Infuse ID 0x{infuse_id:016X}")
-        context.set_output(settings.name, "efuse.status", "burned")
+        self._publish(context, state.factory_mac, raw_id, infuse_id, "burned")
+
+    def _publish(self, context: StageContext, mac: str, raw_id: str, infuse_id: int, status: str) -> None:
+        """Outputs only once the chip holds the ID (the ID pool path publishes its reservation earlier)."""
+        name = self._settings.name
+        if self._settings.provisioning_source != "id_pool":
+            context.set_output(name, f"provisioning.{INFUSE_ID_KEY}", raw_id)
+        context.set_output(name, "hardware_id", mac)
+        context.set_output(name, "efuse.infuse_id", f"0x{infuse_id:016X}")
+        context.set_output(name, "efuse.status", status)
 
     async def _infuse_id(self, hardware_id: str, programmer: object, context: StageContext) -> str:
         if self._settings.provisioning_source == "id_pool":
@@ -116,12 +125,13 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             store_reservation(context, self._settings.name, reservation)
             values = reservation.values
         else:
-            values = self._resolve_infuse_values(programmer, hardware_id, (INFUSE_ID_KEY,))  # type: ignore[arg-type]
+            # The Infuse API client is synchronous; keep it off the event loop.
+            values = await asyncio.to_thread(
+                self._resolve_infuse_values, programmer, hardware_id, (INFUSE_ID_KEY,),  # type: ignore[arg-type]
+            )
         value = values.get(INFUSE_ID_KEY)
         if value is None or not str(value).strip():
             raise InfuseProvisioningError("provisioning response did not include infuse_id")
-        if self._settings.provisioning_source != "id_pool":
-            context.set_output(self._settings.name, f"provisioning.{INFUSE_ID_KEY}", str(value))
         return str(value)
 
 

@@ -253,7 +253,7 @@ async def test_efuse_stage_id_pool_rerun_matches_claimed_row(monkeypatch: pytest
     stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
     logger = Logger()
     assert (await stage.run(logger, StageContext("OTHER"))).outcome == "failed"
-    assert "rerun with the DUT ID used when it was burned" in logger.entries[-1][1] and chip.burned == []
+    assert "claimed that row for DUT ID OTHER" in logger.entries[-1][1] and chip.burned == []
 
 
 async def test_hardware_id_stage_reads_esp32_factory_mac() -> None:
@@ -299,8 +299,12 @@ async def test_openocd_jlink_binary_speed_and_reset(tmp_path: Path) -> None:
         ProgramRequest(image, load_address=0x1000, verify=False, reset_after=True), Logger(),
     )
     command = runner.commands[0]
-    assert command[:9] == ("openocd", "-f", "interface/jlink.cfg", "-c", "adapter serial 801001234",
-                           "-c", "transport select swd", "-c", "adapter speed 2000")
+    # speed_khz goes after the target script (which sets its own speed) and again
+    # after "reset init" (whose handler may change it again)
+    assert command[:13] == ("openocd", "-f", "interface/jlink.cfg", "-c", "adapter serial 801001234",
+                            "-c", "transport select swd", "-f", "target/nrf52.cfg", "-c", "adapter speed 2000",
+                            "-c", "init")
+    assert command[13:17] == ("-c", "reset init", "-c", "adapter speed 2000")
     assert f"flash write_image {{{image}}} 0x00001000 bin" in command
     assert "reset run" in command and not any(item.startswith("verify_image") for item in command)
 
@@ -755,4 +759,64 @@ async def test_infuse_provisioning_negative_uicr_address_fails_the_stage(tmp_pat
     )
     logger = Logger()
     assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert runner.commands == []
+
+
+# -- fourth review round -----------------------------------------------------
+
+async def test_runner_keeps_progress_bar_final_state_without_newlines() -> None:
+    import sys
+
+    from embeint_htf_station.programming.runner import MAX_LINE, run_command
+
+    # 200 KiB of carriage-return redraws and no newline until the end (CubeProgrammer-style)
+    script = ("import sys\nfor i in range(20000): sys.stdout.write(f'\\r{i:>9}%')\n"
+              "sys.stdout.write('\\rdone\\nnext line\\n'); sys.stdout.write('x' * 20000)")
+    logger = Logger()
+    output = await run_command((sys.executable, "-c", script), logger)
+    assert output.stdout.splitlines()[:2] == ["done", "next line"]
+    assert len(output.stdout.splitlines()[2]) == MAX_LINE
+
+
+async def test_runner_terminates_the_tool_when_logging_fails(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    from embeint_htf_station.programming.runner import run_command
+
+    marker = tmp_path / "pid"
+    script = (f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); "
+              "print('hello', flush=True); time.sleep(60)")
+
+    class Broken:
+        calls = 0
+
+        async def log(self, level: str, message: str) -> None:
+            Broken.calls += 1
+            if Broken.calls > 1:  # the "running:" line succeeds, the first tool line fails
+                raise ValueError("log sink failed")
+
+    with pytest.raises(ValueError, match="log sink failed"):
+        await run_command((sys.executable, "-c", script), Broken())
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+
+
+async def test_failed_burn_publishes_no_infuse_id() -> None:
+    chip = EfuseChip()
+    chip.corrupt_readback = True
+    stage, _runner = efuse_stage(chip)
+    context = context_with_hardware_id()
+    assert (await stage.run(Logger(), context)).outcome == "failed"
+    for key in ("efuse.infuse_id", "efuse.status", "provisioning.infuse_id"):
+        assert context.get_output_value(key) is None
+
+
+async def test_hardware_id_words_without_address_is_not_replaced_by_factory_mac() -> None:
+    runner = FakeRunner(respond=EfuseChip())
+    logger = Logger()
+    stage = HardwareIdStage(StageSettings(name="Read", kind="hardware_id", programmer="esp", hardware_id_words=2),
+                            {"esp": ESP_S3}, runner)
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert "requires hardware_id_address and hardware_id_words" in logger.entries[-1][1]
     assert runner.commands == []

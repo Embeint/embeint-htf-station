@@ -107,15 +107,22 @@ class OpenOcdBackend(CliBackend):
             "-c", f"adapter serial {programmer.serial_number}",
             "-c", f"transport select {(programmer.transport or 'swd').lower()}",
         ]
-        if programmer.speed_khz is not None:
-            args.extend(("-c", f"adapter speed {programmer.speed_khz}"))
-        args.extend(("-f", programmer.target_config, "-c", "init"))
+        # Target scripts set their own adapter speed when loaded and again in
+        # reset-init handlers, so speed_khz is applied after the script and
+        # re-applied after every "reset init".
+        args.extend(("-f", programmer.target_config, *self._speed(), "-c", "init"))
         return args
+
+    def _speed(self) -> tuple[str, ...]:
+        speed = self.programmer.speed_khz if self.programmer is not None else None
+        return ("-c", f"adapter speed {speed}") if speed is not None else ()
 
     def command(self, *tcl: str) -> tuple[str, ...]:
         args = self._base()
         for item in tcl:
             args.extend(("-c", item))
+            if item == "reset init":
+                args.extend(self._speed())
         args.extend(("-c", "shutdown"))
         return tuple(args)
 
