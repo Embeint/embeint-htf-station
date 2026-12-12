@@ -117,13 +117,17 @@ def parse_factory_mac(data: dict[str, Any]) -> str:
 
 def parse_summary(stdout: str, layout: InfuseIdLayout) -> EfuseState:
     data = summary_json(stdout)
+    coding = _field(data, "CODING_SCHEME")
+    if layout.requires_coding_scheme_none and not (coding or "").upper().startswith("NONE"):
+        # 3/4 or RS coding also shortens the block espefuse reports; name the real cause.
+        raise EfuseError(f"{layout.block} requires eFuse coding scheme NONE, found {coding}")
     tokens = (_field(data, layout.block) or "").split()
     if len(tokens) != BLOCK_SIZE or not all(re.fullmatch(r"[0-9a-fA-F]{2}", token) for token in tokens):
         raise EfuseError(f"espefuse did not report {layout.block} as {BLOCK_SIZE} bytes")
     return EfuseState(
         factory_mac=parse_factory_mac(data),
         block=bytes(int(token, 16) for token in tokens),
-        coding_scheme=_field(data, "CODING_SCHEME"),
+        coding_scheme=coding,
     )
 
 

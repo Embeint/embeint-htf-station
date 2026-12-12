@@ -138,7 +138,8 @@ class EsptoolBackend(CliBackend):
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:
         def command(path: Path) -> Sequence[str]:
-            return (*self.base_args("no-reset"), "read-flash", f"0x{address:X}", str(length), str(path))
+            # --after hard-reset: leave the chip running its firmware, not the ROM bootloader.
+            return (*self.base_args("hard-reset"), "read-flash", f"0x{address:X}", str(length), str(path))
 
         return await self._read_to_file(command, address, length, logger)
 

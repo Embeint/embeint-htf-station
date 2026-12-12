@@ -258,7 +258,8 @@ async def test_efuse_stage_id_pool_rerun_matches_claimed_row(monkeypatch: pytest
     stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
     logger = Logger()
     assert (await stage.run(logger, StageContext("OTHER"))).outcome == "failed"
-    assert "claimed that row for DUT ID OTHER" in logger.entries[-1][1] and chip.burned == []
+    assert "reservation 6f0d1c2e-0000-4000-8000-000000000001 for DUT ID OTHER" in logger.entries[-1][1]
+    assert "must be reconciled" in logger.entries[-1][1] and chip.burned == []
 
 
 async def test_hardware_id_stage_reads_esp32_factory_mac() -> None:
@@ -1127,3 +1128,43 @@ def test_legacy_program_command_raises_nrfutil_error_for_conflicting_erase() -> 
     settings = StageSettings(name="f", erase_mode="all", chip_erase_mode="ERASE_RANGES_TOUCHED_BY_FIRMWARE")
     with pytest.raises(NrfutilError):
         _nrfutil_program_command(Path("/fw/app.hex"), settings, None)
+
+
+# -- twelfth review round ----------------------------------------------------
+
+async def test_failed_efuse_stage_still_restarts_the_chip() -> None:
+    chip = EfuseChip(block_image(0x1234, layout_for("esp32s3")))  # different ID burned: the stage fails
+    stage, runner = efuse_stage(chip)
+    assert (await stage.run(Logger(), context_with_hardware_id())).outcome == "failed"
+    assert chip.resets == 1 and runner.commands[-1][-1] == "read-mac"
+
+
+async def test_esptool_memory_read_leaves_the_chip_running() -> None:
+    from embeint_htf_station.programming.backends.espressif import EsptoolBackend
+
+    runner = FakeRunner()
+    await EsptoolBackend(ESP_S3, runner).read_memory(0x10000, 8, Logger())
+    assert runner.commands[0][runner.commands[0].index("--after") + 1] == "hard-reset"
+
+
+def test_classic_esp32_three_quarter_coding_reports_the_coding_scheme() -> None:
+    text = summary(bytes(24), block_name="BLOCK3", coding="3/4 (BLK1-3 len=192 bits)",
+                   mac_status="(CRC 0x0d OK)").stdout
+    with pytest.raises(ProgrammingError, match="requires eFuse coding scheme NONE, found 3/4"):
+        parse_summary(text, layout_for("esp32"))
+
+
+async def test_efuse_accepts_the_same_integer_forms_as_uicr_provisioning(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool(monkeypatch, f"0o{INFUSE_ID:o}")
+    chip = EfuseChip()
+    stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
+    assert (await stage.run(Logger(), StageContext("DUT"))).outcome == "passed"
+    assert chip.burned == [block_image(INFUSE_ID, layout_for("esp32s3"))]
+
+
+async def test_unusable_pool_value_names_the_claimed_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool(monkeypatch, "0")
+    stage, _runner = efuse_stage(EfuseChip(), provisioning_source="id_pool")
+    logger = Logger()
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert "reservation 6f0d1c2e-0000-4000-8000-000000000001 for DUT ID DUT" in logger.entries[-1][1]

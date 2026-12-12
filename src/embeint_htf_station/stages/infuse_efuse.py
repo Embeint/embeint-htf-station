@@ -33,7 +33,11 @@ from embeint_htf_station.programming.interface import ProgrammingError
 from embeint_htf_station.programming.registry import create_backend
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
 from embeint_htf_station.stages.id_pool import IdPoolError, PoolReservation, allocate_variables, store_reservation
-from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningError, InfuseProvisioningStage
+from embeint_htf_station.stages.infuse_provisioning import (
+    InfuseProvisioningError,
+    InfuseProvisioningStage,
+    _try_parse_int,
+)
 from embeint_htf_station.stages.programming import resolve_programmer
 
 INFUSE_ID_KEY = "infuse_id"
@@ -68,7 +72,19 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         efuse = EspEfuse(backend)
         await logger.log("info", backend.describe())
         await logger.log("info", f"Infuse ID location: {efuse.layout.block} offset {efuse.layout.offset}, 8 bytes LE")
+        # espefuse (5.x) has no --after option and leaves the chip in the ROM
+        # bootloader, so restart it into its firmware whatever the outcome.
+        try:
+            await self._provision_chip(logger, context, backend, efuse, programmer)
+        except Exception:
+            await _restart(backend, logger)
+            raise
+        await _restart(backend, logger)
 
+    async def _provision_chip(
+        self, logger: StageLogger, context: StageContext, backend: EsptoolBackend, efuse: EspEfuse,
+        programmer: object,
+    ) -> None:
         state = await efuse.read_state(logger)
         expected_hardware_id = context.get_output_value("hardware_id")
         if expected_hardware_id is not None and _normalize(expected_hardware_id) != state.factory_mac:
@@ -81,19 +97,24 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             check_burnable(state, efuse.layout, efuse.chip)  # before reserving or allocating an ID
 
         raw_id, reservation = await self._infuse_id(state.factory_mac, programmer, context)
-        infuse_id = _parse_infuse_id(raw_id)
+        claimed = (
+            f"; ID pool reservation {reservation.reservation_ids.get(INFUSE_ID_KEY)} for DUT ID {context.dut_id} "
+            "was claimed and must be reconciled" if reservation is not None else ""
+        )
+        try:
+            infuse_id = _parse_infuse_id(raw_id)
+        except InfuseProvisioningError as exc:
+            raise InfuseProvisioningError(f"{exc}{claimed}") from None
 
         if current == infuse_id:
             self._record(context, reservation)
             self._publish(context, state.factory_mac, raw_id, infuse_id, "already_provisioned")
             await logger.log("info", f"Infuse ID 0x{infuse_id:016X} already burned; nothing to do")
-            await backend.reset(logger)  # espefuse leaves the chip in the ROM bootloader
             return
         if current != 0:
             hint = (
-                f" (the ID pool claimed that row for DUT ID {context.dut_id}, which differs from the DUT ID used "
-                "when this board was burned; reconcile the row and rerun with the original DUT ID)"
-                if settings.provisioning_source == "id_pool" else ""
+                " (rerun with the DUT ID used when this board was burned: the ID pool returns the row "
+                f"already claimed for that DUT ID{claimed})" if reservation is not None else ""
             )
             raise EfuseError(
                 f"eFuse already holds Infuse ID 0x{current:016X}, expected 0x{infuse_id:016X}; "
@@ -109,7 +130,6 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         if readback != infuse_id:
             raise EfuseError(f"eFuse readback 0x{readback:016X} does not match burned Infuse ID 0x{infuse_id:016X}")
         self._publish(context, state.factory_mac, raw_id, infuse_id, "burned")
-        await backend.reset(logger)  # espefuse leaves the chip in the ROM bootloader
 
     def _publish(self, context: StageContext, mac: str, raw_id: str, infuse_id: int, status: str) -> None:
         """Outputs only once the chip holds the ID (the ID pool reservation is recorded just before burning)."""
@@ -153,12 +173,18 @@ def _normalize(value: object) -> str:
     return text.replace(":", "").replace("-", "")
 
 
-def _parse_infuse_id(value: str) -> int:
-    text = value.strip()
+async def _restart(backend: EsptoolBackend, logger: StageLogger) -> None:
     try:
-        parsed = int(text, 16 if text.lower().startswith("0x") else 10)
-    except ValueError:
-        raise InfuseProvisioningError("infuse_id must be a decimal or 0x-prefixed integer") from None
+        await backend.reset(logger)
+    except (ProgrammingError, OSError) as exc:
+        await logger.log("warning", f"could not restart the chip into its firmware: {exc}")
+
+
+def _parse_infuse_id(value: str) -> int:
+    # Same integer forms infuse_provisioning accepts for UICR values.
+    parsed = _try_parse_int(value)
+    if parsed is None:
+        raise InfuseProvisioningError("infuse_id must be a decimal or 0x/0b/0o-prefixed integer")
     if not 0 < parsed < _U64_MAX:
         raise InfuseProvisioningError("infuse_id must be a non-zero 64-bit value other than all ones")
     return parsed
