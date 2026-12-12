@@ -88,7 +88,7 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
     segmented = False
     finished = False
     for line_no, raw in enumerate(text.splitlines(), start=1):
-        line = raw.strip()
+        line = raw.strip().strip("\x1a").strip()  # some Windows tools append a SUB (Ctrl-Z) byte
         if not line:
             continue
         if finished:

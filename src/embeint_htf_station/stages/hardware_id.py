@@ -9,9 +9,8 @@ from pathlib import Path
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
 from embeint_htf_station.programming.interface import Operation, ProgrammingBackend, ProgrammingError
-from embeint_htf_station.programming.runner import CommandFailedError, run_command, run_with_timeout
+from embeint_htf_station.programming.runner import CommandFailedError, CommandRunner, run_command, run_with_timeout
 from embeint_htf_station.programming.registry import BackendFactory, backend_name, create_backend
-from embeint_htf_station.programming.runner import CommandRunner
 from embeint_htf_station.stages.programming import resolve_programmer
 from embeint_htf_station.targets import HardwareIdTarget, target_device_settings
 
@@ -49,7 +48,7 @@ class HardwareIdStage:
                 await logger.log("info", _describe_jlink(programmer))
                 target = _target_for(programmer, self._settings)
                 await logger.log("info", _reading(programmer, target))
-                hardware_id = await _read_hardware_id(programmer, target, logger)
+                hardware_id = await _read_hardware_id(programmer, target, logger, self._command_runner)
             else:
                 backend = create_backend(programmer, self._command_runner, self._backends)
                 await logger.log("info", backend.describe())
@@ -110,13 +109,16 @@ def _target_for(
     )
 
 
-async def _read_hardware_id(programmer: ProgrammerSettings, target: HardwareIdTarget, logger: StageLogger) -> str:
+async def _read_hardware_id(
+    programmer: ProgrammerSettings, target: HardwareIdTarget, logger: StageLogger,
+    runner: CommandRunner | None = None,
+) -> str:
     script_path = _write_jlink_script(target)
     try:
         # Same runner as the backends: streamed output, the programmer's timeout,
         # and the whole process group stopped on timeout or cancellation.
         output = await run_with_timeout(
-            run_command, _jlink_command(programmer, script_path), logger, programmer.timeout_seconds,
+            runner or run_command, _jlink_command(programmer, script_path), logger, programmer.timeout_seconds,
         )
     except CommandFailedError as exc:
         raise HardwareIdError(str(exc)) from None

@@ -1485,3 +1485,39 @@ async def test_short_verify_read_is_a_programming_error() -> None:
     with pytest.raises(ProgrammingError, match="verify read 1 bytes"):
         await Short(ProgrammerSettings(name="p", kind="jlink"), FakeRunner())._verify_by_readback(
             (Segment(0, b"\x01\x02"),), Logger())
+
+
+# -- nineteenth review round -------------------------------------------------
+
+def test_validation_reset_refuses_non_nordic_targets_on_legacy_jlink() -> None:
+    from embeint_htf_station.stages.infuse_validation import InfuseValidationError, _nrfutil_reset_command
+
+    settings = StageSettings(name="validate", kind="infuse_validation_rtt", programmer="j")
+    stm32 = ProgrammerSettings(name="j", kind="jlink", target_device="stm32l476rg", serial_number=7)
+    with pytest.raises(InfuseValidationError, match="for target_device stm32l476rg"):
+        _nrfutil_reset_command(settings, {"j": stm32})
+
+
+def test_intel_hex_tolerates_a_trailing_sub_byte() -> None:
+    from embeint_htf_station.programming.image import parse_intel_hex
+
+    text = "\n".join([data_record(0, b"\x01"), ":00000001FF", "\x1a"])
+    assert [(s.address, s.data) for s in parse_intel_hex(text)] == [(0, b"\x01")]
+
+
+async def test_jlink_hardware_id_uses_the_stage_runner() -> None:
+    runner = FakeRunner(respond=lambda _command: CommandOutput("00FFC304 = 44332211 88776655"))
+    stage = HardwareIdStage(StageSettings(name="uid", kind="hardware_id", programmer="j"),
+                            {"j": ProgrammerSettings(name="j", kind="jlink", target_device="nrf54l15_m33")}, runner)
+    context = StageContext("DUT")
+    assert (await stage.run(Logger(), context)).outcome == "passed"
+    assert runner.commands[0][0] == "JLinkExe" and context.get_output_value("hardware_id") == "8877665544332211"
+
+
+async def test_ctrl_ap_protection_error_names_the_nordic_setting() -> None:
+    from embeint_htf_station.programming.backends.nordic import NrfutilBackend
+
+    request = ProgramRequest(Path("/fw/app.hex"), EraseMode.ALL, vendor_erase_mode="ERASE_CTRL_AP",
+                             protected_regions=(MemoryRegion(0x10001000, 0x10001008, "id"),))
+    with pytest.raises(ProgrammingError, match="chip_erase_mode ERASE_CTRL_AP would erase protected regions"):
+        await NrfutilBackend(ProgrammerSettings(name="j", kind="jlink"), FakeRunner()).program(request, Logger())

@@ -387,7 +387,7 @@ async def test_hardware_id_on_legacy_jlink_keeps_jlinkexe_reader_for_non_nordic_
 
     seen = []
 
-    async def fake_read(programmer, target, _logger):
+    async def fake_read(programmer, target, _logger, _runner=None):
         seen.append((programmer.target_device, target.address, target.words))
         return "0011"
 

@@ -12,6 +12,7 @@ from typing import Protocol
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
+from embeint_htf_station.programming.backends.nordic import FOREIGN_TARGET_PREFIXES
 from embeint_htf_station.programming.registry import LEGACY_BACKEND, builtin_capabilities
 from embeint_htf_station.stages.nrfutil import NrfutilError
 
@@ -504,6 +505,9 @@ def _nrfutil_reset_command(
         kind = programmer.kind.strip().lower().replace("_", "-")
         if not backend and kind in _OTHER_BACKEND_KINDS:
             backend = f"for kind {programmer.kind}"
+        target = (programmer.target_device or "").strip().lower()
+        if not backend and target.startswith(FOREIGN_TARGET_PREFIXES):
+            backend = f"for target_device {programmer.target_device}"
         if backend and backend != LEGACY_BACKEND:
             raise InfuseValidationError(
                 f"reset_before_capture resets with nrfutil, but programmer {programmer.name} uses backend "

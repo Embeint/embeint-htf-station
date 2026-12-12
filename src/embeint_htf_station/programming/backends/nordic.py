@@ -29,7 +29,7 @@ _GENERIC_TO_NORDIC = {
 NORDIC_TO_GENERIC = {value: key for key, value in _GENERIC_TO_NORDIC.items()}
 # Targets that clearly belong to another vendor. A legacy kind=jlink programmer
 # must not silently run nrfutil against them.
-_FOREIGN_TARGET_PREFIXES = ("stm32", "esp32", "esp8266", "lpc", "mcx", "imxrt", "mimxrt", "rp2", "atsam")
+FOREIGN_TARGET_PREFIXES = ("stm32", "esp32", "esp8266", "lpc", "mcx", "imxrt", "mimxrt", "rp2", "atsam")
 
 CAPABILITIES = Capabilities(
     backend="nrfutil",
@@ -57,7 +57,7 @@ class NrfutilBackend(CliBackend):
     def validate_settings(self) -> None:
         super().validate_settings()
         target = (self.programmer.target_device or "").strip().lower() if self.programmer else ""
-        if target.startswith(_FOREIGN_TARGET_PREFIXES):
+        if target.startswith(FOREIGN_TARGET_PREFIXES):
             raise ProgrammingError(
                 f"target_device {self.programmer.target_device} is not a Nordic device; "  # type: ignore[union-attr]
                 "set programmer backend explicitly (stm32cubeprogrammer, esptool or blhost)",
@@ -85,7 +85,12 @@ class NrfutilBackend(CliBackend):
             raise ProgrammingError(f"unsupported nrfutil chip_erase_mode {vendor}")
         # ERASE_CTRL_AP erases everything the core owns; treat it as ALL for checks.
         generic = NORDIC_TO_GENERIC.get(vendor, EraseMode.ALL) if vendor else request.erase
-        return super()._check_program_request(replace(request, erase=generic, vendor_erase_mode=None))
+        try:
+            return super()._check_program_request(replace(request, erase=generic, vendor_erase_mode=None))
+        except ProgrammingError as exc:
+            if vendor and vendor not in NORDIC_TO_GENERIC:  # name the setting the operator actually wrote
+                raise ProgrammingError(str(exc).replace("erase_mode all", f"chip_erase_mode {vendor}")) from None
+            raise
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
         await self._prepare(request, logger)

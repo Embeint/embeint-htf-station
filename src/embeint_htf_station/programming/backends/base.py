@@ -108,6 +108,8 @@ class CliBackend:
         if kind in images.BIN_SUFFIXES and request.load_address is None:
             raise ProgrammingError(f"raw binary {request.image.name} requires load_address")
         guarded = request.guarded_regions
+        if guarded and request.erase is EraseMode.ALL:
+            self.check_written_regions([], guarded, request.erase)  # refused whatever the image holds
         if self.requires_segments or guarded:
             try:
                 segments = images.load_segments(request.image, request.load_address)
