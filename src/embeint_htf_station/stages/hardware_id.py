@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 import tempfile
 from collections.abc import Mapping
@@ -8,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
+from embeint_htf_station.processes import run_logged_command
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
 from embeint_htf_station.stages.nrfutil import NrfutilError, _describe_programmer, _resolve_programmer
 from embeint_htf_station.targets import HardwareIdTarget, target_device_settings
@@ -74,27 +74,21 @@ def _target_for(programmer: ProgrammerSettings, settings: StageSettings) -> Hard
 
 async def _read_hardware_id(programmer: ProgrammerSettings, target: HardwareIdTarget, logger: StageLogger) -> str:
     script_path = _write_jlink_script(target)
-    command = _jlink_command(programmer, script_path)
-    await logger.log("info", f"running: {' '.join(command)}")
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    stdout, stderr = await process.communicate()
-    script_path.unlink(missing_ok=True)
-    output = stdout.decode("utf-8", errors="replace")
-    error_output = stderr.decode("utf-8", errors="replace")
-    for line in output.splitlines():
-        if line.strip():
-            await logger.log("info", line.strip())
-    for line in error_output.splitlines():
-        if line.strip():
-            await logger.log("warning", line.strip())
-    if process.returncode != 0:
-        raise HardwareIdError(f"JLinkExe exited with status {process.returncode}")
-    return _parse_mem32_hardware_id(output, target.words)
+    lines: list[str] = []
+
+    class CaptureLogger:
+        async def log(self, level: str, message: str) -> None:
+            if level == "info" and _MEM32_RE.match(message.strip()) and len(lines) < target.words:
+                lines.append(message)
+            await logger.log(level, message)
+
+    try:
+        exit_code = await run_logged_command(_jlink_command(programmer, script_path), CaptureLogger())
+        if exit_code != 0:
+            raise HardwareIdError(f"JLinkExe exited with status {exit_code}")
+        return _parse_mem32_hardware_id("\n".join(lines), target.words)
+    finally:
+        script_path.unlink(missing_ok=True)
 
 
 def _write_jlink_script(target: HardwareIdTarget) -> Path:
