@@ -14,6 +14,7 @@ from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.programming.backends.nordic import NrfutilBackend
 from embeint_htf_station.programming.interface import ProgrammingError
 from embeint_htf_station.programming.runner import CommandRunner, run_command
+from embeint_htf_station.stages.base import StageLogger
 from embeint_htf_station.stages.programming import (
     FirmwareFlashStage,
     NrfutilDeviceRecoverStage,
@@ -28,8 +29,19 @@ class NrfutilError(ProgrammingError):
     """Raised when an nrfutil stage is not configured correctly."""
 
 
-_run_command = run_command
-_required_value = required_value
+async def _run_command(args: Sequence[str], logger: StageLogger) -> None:
+    """Legacy helper: same streaming and timeout-safe termination, NrfutilError on failure."""
+    try:
+        await run_command(args, logger)
+    except ProgrammingError as exc:
+        raise NrfutilError(str(exc)) from exc
+
+
+def _required_value(value: str | None, field_name: str) -> str:
+    try:
+        return required_value(value, field_name)
+    except ProgrammingError as exc:
+        raise NrfutilError(str(exc)) from exc
 
 __all__ = [
     "CommandRunner",
@@ -43,7 +55,14 @@ __all__ = [
 def _resolve_programmer(
     settings: StageSettings, programmers: Mapping[str, ProgrammerSettings],
 ) -> ProgrammerSettings | None:
-    return resolve_programmer(settings, programmers)
+    """Legacy helper: J-Link programmers only, as before."""
+    try:
+        programmer = resolve_programmer(settings, programmers)
+    except ProgrammingError as exc:
+        raise NrfutilError(str(exc)) from exc
+    if programmer is not None and programmer.kind != "jlink":
+        raise NrfutilError(f"unsupported programmer kind for nrfutil: {programmer.kind}")
+    return programmer
 
 
 # The legacy helpers below only build strings, as before: they never validate

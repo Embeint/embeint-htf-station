@@ -159,7 +159,7 @@ async def test_firmware_flash_dispatches_to_stm32_backend_without_erase_by_defau
     logger = Logger()
     result = await stage.run(logger, StageContext("DUT"))
     assert result.outcome == "passed", logger.entries
-    assert runner.commands == [("STM32_Programmer_CLI", "-c", "port=SWD", "sn=066DFF", "--skiperase", "-w",
+    assert runner.commands == [("STM32_Programmer_CLI", "-c", "port=SWD", "sn=066DFF", "--skipErase", "-w",
                                 str(tmp_path / "app.hex"), "-v")]
 
 

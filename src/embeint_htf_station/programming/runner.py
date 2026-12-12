@@ -25,6 +25,8 @@ READ_CHUNK = 64 * 1024
 #: After the tool exits, how long its output may take to drain. A helper that
 #: inherited the pipes and keeps them open is stopped after this.
 DRAIN_SECONDS = 1.0
+#: Without process groups (Windows) helpers cannot be detected; bound the drain.
+NO_GROUP_DRAIN_SECONDS = 30.0
 TERMINATE_GRACE_SECONDS = 5.0
 
 
@@ -84,16 +86,23 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
                     task.result()  # a reader failure stops the tool below
         exit_code = waiter.result()
         _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
-        if draining or (_HAS_GROUPS and _group_alive(process)):
-            # The tool exited but left helpers in its group (they may hold the probe).
+        if _HAS_GROUPS and _group_alive(process):
+            # The tool exited but left helpers in its group (they may hold the
+            # probe, and the pipes). Stopping them closes the pipes.
             await logger.log("warning", f"{tool} left helper processes running; stopping them")
             await terminate_process(process)
             _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
+        elif draining:
+            # Nothing else in the group holds the pipes: output is still being
+            # logged, so read all of it (the tool's timeout still applies).
+            _, draining = await asyncio.wait(readers, timeout=None if _HAS_GROUPS else NO_GROUP_DRAIN_SECONDS)
+        if draining:
             for reader in draining:
                 reader.cancel()
-        for result in await asyncio.gather(*readers, return_exceptions=True):
-            if isinstance(result, Exception):
-                raise result
+            await asyncio.gather(*draining, return_exceptions=True)
+            raise ProgrammingError(f"{tool} exited but its output never ended; output is incomplete")
+        for reader in readers:
+            reader.result()  # raise a reader's logging/streaming failure
     except BaseException:
         # Cancellation, timeout or any streaming/logging failure: never leave the
         # tool running and holding the probe, nor a reader logging after return.
@@ -130,14 +139,16 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
     signalled even when the launcher has already exited. Without process groups
     (Windows) only the tool itself can be stopped.
     """
+    # Process.wait() also waits for the pipes, which a helper may hold; poll
+    # the tool's own exit status instead so termination is always bounded.
     if not _HAS_GROUPS:
         if process.returncode is None:
             process.terminate()
             try:
-                await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE_SECONDS)
+                await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
             except TimeoutError:
                 process.kill()
-                await process.wait()
+                await _exited(process)
         return
     _signal_group(process, signal.SIGTERM)
     loop = asyncio.get_running_loop()
@@ -147,8 +158,7 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
             return
         await asyncio.sleep(0.05)
     _signal_group(process, signal.SIGKILL)
-    if process.returncode is None:
-        await process.wait()
+    await _exited(process)
 
 
 _HAS_GROUPS = hasattr(os, "killpg") and hasattr(signal, "SIGKILL")

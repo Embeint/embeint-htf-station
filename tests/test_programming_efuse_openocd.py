@@ -713,12 +713,12 @@ async def test_stm32_no_erase_refuses_sharing_a_sector_with_protected_data(tmp_p
     runner = FakeRunner()
     backend = Stm32CubeProgrammerBackend(programmer, runner)
     same_sector = (MemoryRegion(0x08000100, 0x08000108, "id"),)
-    with pytest.raises(ProgrammingError, match="--skiperase is not bench-verified"):
+    with pytest.raises(ProgrammingError, match="--skipErase is not bench-verified"):
         await backend.program(ProgramRequest(image, protected_regions=same_sector), Logger())
     assert runner.commands == []
     other_sector = (MemoryRegion(0x08004000, 0x08004008, "id"),)
     await backend.program(ProgramRequest(image, protected_regions=other_sector), Logger())
-    assert "--skiperase" in runner.commands[0]
+    assert "--skipErase" in runner.commands[0]
 
 
 @pytest.mark.parametrize(("programmer", "message"), [
@@ -889,7 +889,7 @@ async def test_provisioning_precheck_matches_stm32_no_erase_check(
     )
     logger = Logger()
     assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
-    assert "--skiperase is not bench-verified" in logger.entries[-1][1]
+    assert "--skipErase is not bench-verified" in logger.entries[-1][1]
     assert reserved == [] and runner.commands == []
 
 
@@ -1061,3 +1061,36 @@ def test_legacy_nrfutil_helpers_build_commands_without_validating() -> None:
     simulated = ProgrammerSettings(name="p", kind="simulated", serial_number=5, target_device="stm32l476rg")
     assert _describe_programmer(simulated) == "using programmer p, kind=simulated, serial=5, target=stm32l476rg"
     assert _nrfutil_device_command(("reset",), simulated) == ("nrfutil", "device", "reset", "--serial-number", "5")
+
+
+# -- tenth review round ------------------------------------------------------
+
+async def test_slow_log_sink_never_truncates_successful_output() -> None:
+    import sys
+
+    from embeint_htf_station.programming.runner import run_command
+
+    class SlowLogger(Logger):
+        async def log(self, level: str, message: str) -> None:
+            await asyncio.sleep(0.01)  # e.g. an MQTT flush per line
+            await super().log(level, message)
+
+    script = "import json; print(json.dumps({'values': list(range(300))}, indent=1))"
+    output = await run_command((sys.executable, "-c", script), SlowLogger())
+    assert json.loads(output.stdout)["values"] == list(range(300))
+
+
+async def test_legacy_nrfutil_helpers_keep_raising_nrfutil_error() -> None:
+    import sys
+
+    from embeint_htf_station.stages.nrfutil import NrfutilError, _required_value, _resolve_programmer, _run_command
+
+    with pytest.raises(NrfutilError, match="exited with status 3"):
+        await _run_command((sys.executable, "-c", "raise SystemExit(3)"), Logger())
+    with pytest.raises(NrfutilError, match="requires firmware_id"):
+        _required_value(" ", "firmware_id")
+    settings = StageSettings(name="s", programmer="st")
+    with pytest.raises(NrfutilError, match="unsupported programmer kind for nrfutil: stlink"):
+        _resolve_programmer(settings, {"st": ProgrammerSettings(name="st", kind="stlink")})
+    with pytest.raises(NrfutilError, match="unknown programmer"):
+        _resolve_programmer(settings, {})

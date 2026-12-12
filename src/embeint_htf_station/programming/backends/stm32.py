@@ -1,9 +1,11 @@
 """ST STM32 backend using STM32CubeProgrammer CLI over ST-LINK SWD/JTAG.
 
 Source: ST UM2237 (Rev 31). ``-w`` "is preceded by the erase operation" of the
-sectors it programs, so a no-erase request adds ``--skiperase`` (UM2237 section
+sectors it programs, so a no-erase request adds ``--skipErase`` (UM2237 section
 3.2.42, added in Rev 24 / STM32CubeProgrammer 2.16). Older CLIs without that
-option are not supported for no-erase programming. ``--skiperase`` is placed
+option are not supported for no-erase programming. Spelling and position follow
+the UM2237 example (``-c port=swd --skipErase -d file``) and ST community
+reports of it working; ST's 2.23 online docs print it lowercase. It is placed
 before ``-w`` because the CLI runs commands in order.
 
 Defence in depth: the option is not bench-verified yet, and a CLI that ignored
@@ -45,7 +47,7 @@ CAPABILITIES = Capabilities(
     image_suffixes=frozenset({".hex", ".bin", ".elf", ".srec", ".s19"}),
     families=("STM32 Cortex-M MCUs supported by STM32CubeProgrammer over ST-LINK (not STM32MP)",),
     notes=(
-        "erase_mode none uses --skiperase; touched_ranges uses the tool's own pre-download sector erase.",
+        "erase_mode none uses --skipErase; touched_ranges uses the tool's own pre-download sector erase.",
         "recover runs -rdu (RDP level 1 -> 0), which mass-erases flash on the device.",
         "serial_number (ST-LINK sn=) is required so multi-probe stations cannot select the wrong probe.",
     ),
@@ -87,7 +89,7 @@ class Stm32CubeProgrammerBackend(CliBackend):
         if request.erase is EraseMode.ALL:
             command.extend(("-e", "all"))
         elif request.erase is EraseMode.NONE:
-            command.append("--skiperase")
+            command.append("--skipErase")
         command.extend(("-w", str(request.image)))
         if request.load_address is not None:
             command.append(f"0x{request.load_address:08X}")
@@ -106,7 +108,7 @@ class Stm32CubeProgrammerBackend(CliBackend):
                 check_protected_regions(regions, guarded, EraseMode.TOUCHED_RANGES, self.erase_granularity(), self.name)
             except ProgrammingError as exc:
                 raise ProgrammingError(
-                    f"erase_mode none shares an erase sector with a protected region, and --skiperase is not "
+                    f"erase_mode none shares an erase sector with a protected region, and --skipErase is not "
                     f"bench-verified, so this is refused: {exc}",
                 ) from None
 

@@ -169,7 +169,7 @@ async def test_nrfutil_touched_range_erase_checks_configured_page_size(app_hex: 
 # -- STM32CubeProgrammer -------------------------------------------------
 
 @pytest.mark.parametrize(("erase", "erase_args"), [
-    (EraseMode.NONE, ("--skiperase",)),
+    (EraseMode.NONE, ("--skipErase",)),
     (EraseMode.TOUCHED_RANGES, ()),
     (EraseMode.ALL, ("-e", "all")),
 ])
@@ -193,7 +193,7 @@ async def test_stm32_binary_requires_load_address_and_honours_connection_options
     await backend.program(ProgramRequest(image, load_address=0x08004000, verify=False, reset_after=True), Logger())
     assert runner.commands == [(
         "/opt/st/bin/STM32_Programmer_CLI", "-c", "port=JTAG", "sn=066DFF", "freq=1800", "mode=UR",
-        "--skiperase", "-w", str(image), "0x08004000", "-rst",
+        "--skipErase", "-w", str(image), "0x08004000", "-rst",
     )]
 
 

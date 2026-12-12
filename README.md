@@ -233,7 +233,7 @@ command runs):
 
 | Operation / erase | `nrfutil` | `stm32cubeprogrammer` | `esptool` | `blhost` | `openocd` |
 | --- | --- | --- | --- | --- | --- |
-| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skiperase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` (never the erasing `program` helper) |
+| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skipErase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` (never the erasing `program` helper) |
 | program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned | ✓ `flash write_image erase` |
 | program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` | ✓ `flash erase_sector <bank> 0 last` for every main flash bank (`*.flash`) |
 | Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — | — |
@@ -257,9 +257,10 @@ virtual-chip mode. They have
 **not** been validated on hardware in this repository. Run a bench check on
 each MCU family before production use. In particular:
 
-- STM32: confirm that the installed CubeProgrammer accepts `--skiperase` and
-  exits with an error on unknown options. UM2237 spells it both `--skiperase`
-  and `--skipErase`. Also confirm that its pre-download sector erase only
+- STM32: confirm that the installed CubeProgrammer accepts `--skipErase` and
+  exits with an error on unknown options. The UM2237 example and ST community
+  reports use `--skipErase` before or after the download command; ST's 2.23
+  online docs print `--skiperase`. Also confirm that its pre-download sector erase only
   touches the image's sectors. Until then, an `erase_mode: none` image may not
   share an erase sector with a protected region on this backend.
 - nRF53/nRF91: confirm that `ERASE_RANGES_TOUCHED_BY_FIRMWARE` never escalates
