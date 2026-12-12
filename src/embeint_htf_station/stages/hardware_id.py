@@ -104,7 +104,10 @@ def _target_for(
             f"no hardware ID reader configured for target_device={programmer.target_device!r}; "
             "set hardware_id_address and hardware_id_words on the stage",
         )
-    return HardwareIdTarget(address=address or target.hardware_id.address, words=words or target.hardware_id.words)
+    return HardwareIdTarget(
+        address=address if address is not None else target.hardware_id.address,
+        words=words if words is not None else target.hardware_id.words,
+    )
 
 
 async def _read_hardware_id(programmer: ProgrammerSettings, target: HardwareIdTarget, logger: StageLogger) -> str:

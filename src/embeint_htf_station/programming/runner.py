@@ -83,25 +83,54 @@ def _last_redraw(raw: bytes) -> bytes:
 
 
 async def terminate_process(process: asyncio.subprocess.Process) -> None:
-    """Stop a tool and its children. Vendor CLIs often spawn helper processes."""
-    if process.returncode is not None:
+    """Stop a tool and its helper processes.
+
+    Vendor CLIs often start helpers (nrfutil runs nrfutil-device) that can
+    outlive the launcher and keep the probe open, so the whole process group is
+    signalled even when the launcher has already exited. Without process groups
+    (Windows) only the tool itself can be stopped.
+    """
+    if not _HAS_GROUPS:
+        if process.returncode is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE_SECONDS)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
         return
     _signal_group(process, signal.SIGTERM)
-    try:
-        await asyncio.wait_for(process.wait(), timeout=TERMINATE_GRACE_SECONDS)
-    except TimeoutError:
-        _signal_group(process, signal.SIGKILL)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TERMINATE_GRACE_SECONDS
+    while loop.time() < deadline:
+        if process.returncode is not None and not _group_alive(process):
+            return
+        await asyncio.sleep(0.05)
+    _signal_group(process, signal.SIGKILL)
+    if process.returncode is None:
         await process.wait()
+
+
+_HAS_GROUPS = hasattr(os, "killpg") and hasattr(signal, "SIGKILL")
+
+
+def _group_alive(process: asyncio.subprocess.Process) -> bool:
+    try:
+        os.killpg(process.pid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+    return True
 
 
 def _signal_group(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
     try:
         os.killpg(process.pid, sig)
     except (ProcessLookupError, PermissionError, OSError):
-        try:
-            process.send_signal(sig)
-        except ProcessLookupError:
-            pass
+        if process.returncode is None:
+            try:
+                process.send_signal(sig)
+            except ProcessLookupError:
+                pass
 
 
 async def run_with_timeout(

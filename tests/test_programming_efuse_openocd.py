@@ -6,6 +6,7 @@ fixtures mirror ``espefuse`` 5.1 ``summary --format json`` output captured in
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import struct
@@ -877,3 +878,41 @@ async def test_unusable_id_pool_value_is_never_recorded(monkeypatch: pytest.Monk
     assert (await stage.run(Logger(), context)).outcome == "failed"
     assert context.get_output_value("provisioning.infuse_id") is None and "infuse_id" not in context.reserved_values
     assert chip.burned == []
+
+
+# -- sixth review round ------------------------------------------------------
+
+async def test_timeout_kills_helpers_that_outlive_the_launcher(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    from embeint_htf_station.programming.interface import ProgrammingTimeoutError
+    from embeint_htf_station.programming.runner import run_command, run_with_timeout
+
+    marker = tmp_path / "helper.pid"
+    # The launcher starts a helper that inherits stdout, records its pid and exits at once.
+    script = (
+        "import subprocess, sys\n"
+        "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(marker)!r}, 'w').write(str(helper.pid))\n"
+    )
+    with pytest.raises(ProgrammingTimeoutError):
+        await run_with_timeout(run_command, (sys.executable, "-c", script), Logger(), 1.0)
+    helper = int(marker.read_text())
+    for _ in range(100):
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        os.kill(helper, 9)
+        pytest.fail("helper process survived the timeout")
+
+
+def test_explicit_zero_hardware_id_address_is_not_replaced_by_table() -> None:
+    from embeint_htf_station.stages.hardware_id import _target_for
+
+    programmer = ProgrammerSettings(name="j", kind="jlink", target_device="nrf54l15_xxca")
+    target = _target_for(programmer, StageSettings(name="uid", kind="hardware_id", hardware_id_address="0x0"))
+    assert target.address == 0
