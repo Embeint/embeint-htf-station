@@ -1436,3 +1436,52 @@ async def test_reader_cancelled_by_the_log_sink_is_a_programming_error() -> None
 
     with pytest.raises(ProgrammingError, match="output was cancelled"):
         await run_command((sys.executable, "-c", "print('hello', flush=True); import time; time.sleep(5)"), ClosingLogger())
+
+
+# -- eighteenth review round -------------------------------------------------
+
+def test_elf_with_zeroed_load_addresses_uses_virtual_addresses(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.image import load_segments
+
+    elf = tmp_path / "zero-paddr.elf"
+    elf.write_bytes(elf32([(1, 0, b"\x01" * 8, 0x08000000), (1, 0, b"\x02" * 4, 0x08001000)]))
+    assert [(s.address, len(s.data)) for s in load_segments(elf, None)] == [(0x08000000, 8), (0x08001000, 4)]
+
+
+async def test_jlink_hardware_id_runs_through_the_bounded_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    from embeint_htf_station.stages import hardware_id
+    from embeint_htf_station.stages.hardware_id import HardwareIdTarget
+
+    seen: dict[str, object] = {}
+
+    async def fake_run_with_timeout(runner, args, logger, timeout):
+        seen.update(runner=runner, args=args, timeout=timeout)
+        return CommandOutput("J-Link>mem32 0x00FFC304,2\n00FFC304 = 44332211 88776655")
+
+    monkeypatch.setattr(hardware_id, "run_with_timeout", fake_run_with_timeout)
+    programmer = ProgrammerSettings(name="j", kind="jlink", target_device="nrf54l15_m33", serial_number=7,
+                                    timeout_seconds=30, transport="jtag", speed_khz=1000)
+    value = await hardware_id._read_hardware_id(programmer, HardwareIdTarget(0x00FFC304, 2), Logger())
+    assert value == "8877665544332211" and seen["timeout"] == 30 and seen["runner"] is hardware_id.run_command
+    args = seen["args"]
+    assert args[args.index("-if") + 1] == "JTAG" and args[args.index("-speed") + 1] == "1000"
+    assert not Path(args[args.index("-CommanderScript") + 1]).exists()  # script removed afterwards
+
+
+async def test_short_verify_read_is_a_programming_error() -> None:
+    from embeint_htf_station.programming.backends.base import CliBackend
+    from embeint_htf_station.programming.image import Segment
+    from embeint_htf_station.programming.interface import Capabilities, Operation
+
+    class Short(CliBackend):
+        name = "short"
+        capabilities = Capabilities(backend="short", vendor="x", tool="x", probe_kinds=frozenset({"jlink"}),
+                                    operations=frozenset({Operation.READ_MEMORY}), program_erase_modes=frozenset(),
+                                    standalone_erase_modes=frozenset(), image_suffixes=frozenset(), families=())
+
+        async def read_memory(self, address: int, length: int, logger) -> bytes:  # noqa: ANN001
+            return b"\x01"
+
+    with pytest.raises(ProgrammingError, match="verify read 1 bytes"):
+        await Short(ProgrammerSettings(name="p", kind="jlink"), FakeRunner())._verify_by_readback(
+            (Segment(0, b"\x01\x02"),), Logger())

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import re
 import tempfile
 from collections.abc import Mapping
@@ -10,6 +9,7 @@ from pathlib import Path
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
 from embeint_htf_station.programming.interface import Operation, ProgrammingBackend, ProgrammingError
+from embeint_htf_station.programming.runner import CommandFailedError, run_command, run_with_timeout
 from embeint_htf_station.programming.registry import BackendFactory, backend_name, create_backend
 from embeint_htf_station.programming.runner import CommandRunner
 from embeint_htf_station.stages.programming import resolve_programmer
@@ -112,27 +112,17 @@ def _target_for(
 
 async def _read_hardware_id(programmer: ProgrammerSettings, target: HardwareIdTarget, logger: StageLogger) -> str:
     script_path = _write_jlink_script(target)
-    command = _jlink_command(programmer, script_path)
-    await logger.log("info", f"running: {' '.join(command)}")
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    stdout, stderr = await process.communicate()
-    script_path.unlink(missing_ok=True)
-    output = stdout.decode("utf-8", errors="replace")
-    error_output = stderr.decode("utf-8", errors="replace")
-    for line in output.splitlines():
-        if line.strip():
-            await logger.log("info", line.strip())
-    for line in error_output.splitlines():
-        if line.strip():
-            await logger.log("warning", line.strip())
-    if process.returncode != 0:
-        raise HardwareIdError(f"JLinkExe exited with status {process.returncode}")
-    return _parse_mem32_hardware_id(output, target.words)
+    try:
+        # Same runner as the backends: streamed output, the programmer's timeout,
+        # and the whole process group stopped on timeout or cancellation.
+        output = await run_with_timeout(
+            run_command, _jlink_command(programmer, script_path), logger, programmer.timeout_seconds,
+        )
+    except CommandFailedError as exc:
+        raise HardwareIdError(str(exc)) from None
+    finally:
+        script_path.unlink(missing_ok=True)
+    return _parse_mem32_hardware_id(output.stdout, target.words)
 
 
 def _uses_jlink_reader(programmer: ProgrammerSettings) -> bool:
@@ -177,9 +167,9 @@ def _jlink_command(programmer: ProgrammerSettings, script_path: Path) -> tuple[s
         "-device",
         programmer.target_device,
         "-if",
-        "SWD",
+        (programmer.transport or "SWD").upper(),
         "-speed",
-        "4000",
+        str(programmer.speed_khz or 4000),
         "-autoconnect",
         "1",
         "-CommanderScript",

@@ -208,6 +208,10 @@ class CliBackend:
     ) -> None:
         for segment in segments:
             actual = await self.read_memory(segment.address, len(segment.data), logger)
+            if len(actual) != len(segment.data):
+                raise ProgrammingError(
+                    f"verify read {len(actual)} bytes at 0x{segment.address:08X}, expected {len(segment.data)}",
+                )
             if actual != segment.data:
                 mismatch = next(index for index, (a, b) in enumerate(zip(actual, segment.data)) if a != b)
                 raise ProgrammingError(

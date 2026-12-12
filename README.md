@@ -472,8 +472,11 @@ station never write-protects or read-protects the block.
   backend (`stlink`, `serial`, `usb`, `cmsis-dap`), instead of passing that
   probe's serial number to nrfutil; use an `mcu_reset` stage there instead.
   Other programmers without a `backend` behave as before.
-- Every tool invocation now has a timeout (`timeout_seconds`, default 600 s,
-  up to 3600 s), including legacy nrfutil stages that previously had none.
+- Every programming tool invocation now has a timeout (`timeout_seconds`,
+  default 600 s, up to 3600 s), including legacy nrfutil stages and the
+  J-Link `hardware_id` read (which also honours `transport` and `speed_khz`
+  now, defaulting to SWD at 4000 kHz as before). The RTT capture tools of
+  `infuse_validation_rtt` keep that stage's own timeouts.
   Raise it on the programmer for slow operations such as nRF91 modem firmware
   updates at low probe speeds. Timeout or stage cancellation terminates the
   tool's process group. A command is complete when the tool itself exits:

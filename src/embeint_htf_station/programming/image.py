@@ -214,18 +214,26 @@ def parse_elf(data: bytes, name: str = "image") -> tuple[Segment, ...]:
             layout, minimum = order + "IIIIIIII", 32
         if phnum and phentsize < minimum:
             raise ProgrammingError(f"{name}: invalid ELF program header size")
-        memory = _Layout(name)
+        loads: list[tuple[int, int, int, int]] = []  # (index, offset, paddr, vaddr) of PT_LOAD with data
+        sizes: list[int] = []
         for index in range(phnum):
             fields = struct.unpack_from(layout, data, phoff + index * phentsize)
             if wide:
-                p_type, _flags, offset, _vaddr, paddr, filesz, _memsz, _align = fields
+                p_type, _flags, offset, vaddr, paddr, filesz, _memsz, _align = fields
             else:
-                p_type, offset, _vaddr, paddr, filesz, _memsz, _flags, _align = fields
+                p_type, offset, vaddr, paddr, filesz, _memsz, _flags, _align = fields
             if p_type != 1 or filesz == 0:  # PT_LOAD with bytes to write
                 continue
             if offset + filesz > len(data):
                 raise ProgrammingError(f"{name}: ELF segment {index} extends past the end of the file")
-            memory.add(paddr, data[offset:offset + filesz])
+            loads.append((index, offset, paddr, vaddr))
+            sizes.append(filesz)
+        # Some linkers leave every p_paddr zero; like OpenOCD and BFD, use the
+        # virtual addresses then.
+        use_vaddr = len(loads) > 1 and all(paddr == 0 for _index, _offset, paddr, _vaddr in loads)
+        memory = _Layout(name)
+        for (_index, offset, paddr, vaddr), filesz in zip(loads, sizes, strict=True):
+            memory.add(vaddr if use_vaddr else paddr, data[offset:offset + filesz])
     except struct.error:
         raise ProgrammingError(f"{name}: truncated ELF program headers") from None
     return memory.segments("ELF file has no loadable data")
