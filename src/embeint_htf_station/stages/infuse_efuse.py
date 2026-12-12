@@ -120,6 +120,8 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
                 allocate_variables, self._station_settings, context.dut_id,
                 (INFUSE_ID_KEY,), self._settings.record_version,
             )
+            # Never record a value that can never be burned.
+            _parse_infuse_id(str(reservation.values.get(INFUSE_ID_KEY, "")))
             # store_reservation publishes provisioning.infuse_id exactly as reserved;
             # commit_variables compares against it, so it must not be reformatted.
             store_reservation(context, self._settings.name, reservation)

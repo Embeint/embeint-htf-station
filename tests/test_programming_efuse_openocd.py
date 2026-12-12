@@ -820,3 +820,60 @@ async def test_hardware_id_words_without_address_is_not_replaced_by_factory_mac(
     assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
     assert "requires hardware_id_address and hardware_id_words" in logger.entries[-1][1]
     assert runner.commands == []
+
+
+# -- fifth review round ------------------------------------------------------
+
+async def test_runner_keeps_crlf_lines() -> None:
+    import sys
+
+    from embeint_htf_station.programming.runner import run_command
+
+    logger = Logger()
+    script = "import sys; sys.stdout.buffer.write(b'{\\r\\n  \"ok\": 1\\r\\n}\\r\\n'); sys.stderr.buffer.write(b'bad\\r\\n')"
+    output = await run_command((sys.executable, "-c", script), logger)
+    assert output.stdout.splitlines() == ["{", '  "ok": 1', "}"]
+    assert ("warning", "bad") in logger.entries
+
+
+async def test_provisioning_precheck_matches_stm32_no_erase_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from embeint_htf_station.stages import infuse_provisioning
+
+    reserved: list[tuple] = []
+    monkeypatch.setattr(infuse_provisioning, "allocate_variables", lambda *args: reserved.append(args))
+    runner = FakeRunner()
+    stage = InfuseProvisioningStage(
+        StageSettings(name="Provision", kind="infuse_provisioning", programmer="st", provisioning_source="id_pool",
+                      constants=("infuse_id",),
+                      uicr=(UicrWriteSettings(name="infuse_id", address="0x1FFF7000", source="literal", value="1",
+                                              width_bits=64),),
+                      protected_regions=(ProtectedRegionSettings(name="cal", address=0x1FFF7100, size=8),)),
+        {"st": ProgrammerSettings(name="st", kind="stlink", backend="stm32cubeprogrammer", serial_number="066D",
+                                  target_device="stm32f407vg", flash_sector_size=0x400)},
+        Settings(org_id="org", station_id="station", firmware_cache_dir=str(tmp_path / "fw")), run_command=runner,
+    )
+    logger = Logger()
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert "--skiperase is not bench-verified" in logger.entries[-1][1]
+    assert reserved == [] and runner.commands == []
+
+
+async def test_bad_hardware_id_address_fails_the_stage() -> None:
+    logger = Logger()
+    stage = HardwareIdStage(StageSettings(name="Read", kind="hardware_id", programmer="esp",
+                                          hardware_id_address="0x1FFF_75G0", hardware_id_words=2),
+                            {"esp": ESP_S3}, FakeRunner())
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert "is not an integer or 0x-prefixed hex value" in logger.entries[-1][1]
+
+
+async def test_unusable_id_pool_value_is_never_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool(monkeypatch, "not-a-number")
+    chip = EfuseChip()
+    stage, _runner = efuse_stage(chip, provisioning_source="id_pool")
+    context = StageContext("DUT")
+    assert (await stage.run(Logger(), context)).outcome == "failed"
+    assert context.get_output_value("provisioning.infuse_id") is None and "infuse_id" not in context.reserved_values
+    assert chip.burned == []

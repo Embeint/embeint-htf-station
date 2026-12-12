@@ -44,8 +44,8 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
 
     async def emit(raw: bytes, level: str, capture: bool) -> None:
         nonlocal size
-        # A carriage return redraws the line: keep only its final state.
-        text = raw.rsplit(b"\r", 1)[-1][-MAX_LINE:].decode("utf-8", errors="replace").rstrip()
+        # CRLF ends a line; any other carriage return redraws it, so keep its final state.
+        text = _last_redraw(raw)[-MAX_LINE:].decode("utf-8", errors="replace").rstrip()
         if not text:
             return
         await logger.log(level, text)
@@ -62,7 +62,7 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
             for line in lines:
                 await emit(line, level, capture)
             if len(pending) > MAX_LINE:
-                pending = pending.rsplit(b"\r", 1)[-1][-MAX_LINE:]  # bounded memory without a newline
+                pending = _last_redraw(pending)[-MAX_LINE:]  # bounded memory without a newline
         await emit(pending, level, capture)
 
     try:
@@ -76,6 +76,10 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
     if exit_code != 0:
         raise CommandFailedError(os.path.basename(args[0]), exit_code)
     return CommandOutput("\n".join(captured))
+
+
+def _last_redraw(raw: bytes) -> bytes:
+    return raw.removesuffix(b"\r").rsplit(b"\r", 1)[-1]
 
 
 async def terminate_process(process: asyncio.subprocess.Process) -> None:

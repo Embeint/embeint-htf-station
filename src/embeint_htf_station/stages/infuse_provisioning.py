@@ -67,9 +67,12 @@ class InfuseProvisioningStage:
             preflight_program(self._settings, backend)
             planned = self._planned_regions(programmer)
             erase, _vendor = resolve_erase(self._settings, backend)
-            granularity = getattr(backend, "erase_granularity", lambda: None)()
-            check_protected_regions(planned, protected_regions(self._settings, context), erase, granularity,
-                                    backend.name)
+            guarded = protected_regions(self._settings, context)
+            checker = getattr(backend, "check_written_regions", None)
+            if checker is not None:  # the same check the backend applies while programming
+                checker(planned, guarded, erase)
+            else:
+                check_protected_regions(planned, guarded, erase, None, backend.name)
             dut_id = context.dut_id
             requested_keys = _requested_provisioning_keys(self._settings)
             hardware_id_value = context.get_output_value("hardware_id")

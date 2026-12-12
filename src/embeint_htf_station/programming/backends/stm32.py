@@ -23,6 +23,7 @@ from embeint_htf_station.programming.backends.base import CliBackend
 from embeint_htf_station.programming.interface import (
     Capabilities,
     EraseMode,
+    MemoryRegion,
     Operation,
     ProgramRequest,
     ProgrammingError,
@@ -96,19 +97,21 @@ class Stm32CubeProgrammerBackend(CliBackend):
             command.append("-rst")
         return tuple(command)
 
-    async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        segments = await self._prepare(request, logger)
-        if request.erase is EraseMode.NONE and request.guarded_regions and segments is not None:
+    def check_written_regions(
+        self, regions: Sequence[MemoryRegion], guarded: Sequence[MemoryRegion], erase: EraseMode,
+    ) -> None:
+        super().check_written_regions(regions, guarded, erase)
+        if erase is EraseMode.NONE and guarded:
             try:
-                check_protected_regions(
-                    [segment.region for segment in segments], request.guarded_regions, EraseMode.TOUCHED_RANGES,
-                    self.erase_granularity(), self.name,
-                )
+                check_protected_regions(regions, guarded, EraseMode.TOUCHED_RANGES, self.erase_granularity(), self.name)
             except ProgrammingError as exc:
                 raise ProgrammingError(
                     f"erase_mode none shares an erase sector with a protected region, and --skiperase is not "
                     f"bench-verified, so this is refused: {exc}",
                 ) from None
+
+    async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
+        await self._prepare(request, logger)
         await self._run(self.program_command(request), logger)
 
     async def erase(self, mode: EraseMode, logger: StageLogger) -> None:

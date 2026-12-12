@@ -319,13 +319,33 @@ def _blhost_responder(sector_size: int = 0x200):
     return respond
 
 
+PAGE = bytes(range(16)) + b"\xff" * (0x100 - 16) + b"\xde\xad\xbe\xef"  # app_hex as one 512-byte-page write
+
+
 async def test_blhost_no_erase_writes_segments_and_verifies_by_readback(app_hex: Path) -> None:
-    runner = FakeRunner(respond=_blhost_responder(), memory={0x10000: bytes(range(16)), 0x10100: b"\xde\xad\xbe\xef"})
+    written: list[bytes] = []
+
+    def respond(command: tuple[str, ...]):
+        if command[4] == "write-memory":
+            written.append(Path(command[-1]).read_bytes())
+        return _blhost_responder()(command)
+
+    runner = FakeRunner(respond=respond, memory={0x10000: PAGE})
     await BlhostBackend(NXP_UART, runner).program(ProgramRequest(app_hex), Logger())
     verbs = [command[4] for command in runner.commands]
-    assert verbs == ["write-memory", "write-memory", "read-memory", "read-memory"]
+    # both segments share one 512-byte flash page, which LPC55 programs once per erase
+    assert verbs == ["write-memory", "read-memory"]
     assert runner.commands[0][:6] == ("blhost", "-p", "/dev/ttyACM0,115200", "-j", "write-memory", "0x00010000")
+    assert written == [PAGE]
     assert not any("erase" in verb for verb in verbs)
+
+
+async def test_blhost_keeps_segments_in_different_pages_separate(tmp_path: Path) -> None:
+    image = write_hex(tmp_path / "two-pages.hex", [data_record(0x0000, b"\x01" * 4), data_record(0x0400, b"\x02" * 4)])
+    runner = FakeRunner(respond=_blhost_responder(), memory={0x0: b"\x01" * 4, 0x400: b"\x02" * 4})
+    await BlhostBackend(NXP_UART, runner).program(ProgramRequest(image), Logger())
+    assert [command[4:6] for command in runner.commands if command[4] == "write-memory"] == [
+        ("write-memory", "0x00000000"), ("write-memory", "0x00000400")]
 
 
 async def test_blhost_touched_ranges_queries_sector_size_and_erases_aligned_regions(app_hex: Path) -> None:
@@ -367,7 +387,7 @@ async def test_blhost_reports_status_failure_and_verify_mismatch(app_hex: Path) 
 
     with pytest.raises(ProgrammingError, match="blhost write-memory failed: Error 10200"):
         await BlhostBackend(NXP_UART, FakeRunner(respond=fail_write)).program(ProgramRequest(app_hex), Logger())
-    runner = FakeRunner(respond=_blhost_responder(), memory={0x10000: b"\x00" * 16, 0x10100: b"\xde\xad\xbe\xee"})
+    runner = FakeRunner(respond=_blhost_responder(), memory={0x10000: b"\x00" * 16 + PAGE[16:]})
     with pytest.raises(ProgrammingError, match="verify failed at 0x00010001: read 0x00, expected 0x01"):
         await BlhostBackend(NXP_UART, runner).program(ProgramRequest(app_hex), Logger())
 

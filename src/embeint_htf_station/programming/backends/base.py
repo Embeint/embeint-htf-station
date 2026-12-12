@@ -12,6 +12,7 @@ from embeint_htf_station.programming.interface import (
     CommandOutput,
     EraseMode,
     EraseRequiredError,
+    MemoryRegion,
     Operation,
     ProgrammingError,
     ProgramRequest,
@@ -117,11 +118,14 @@ class CliBackend:
                     ) from None
                 segments = None  # only run-recorded regions and no erase: see ProgramRequest.recorded_regions
         if guarded and segments is not None:
-            check_protected_regions(
-                [segment.region for segment in segments], guarded, request.erase,
-                self.erase_granularity(), self.name,
-            )
+            self.check_written_regions([segment.region for segment in segments], guarded, request.erase)
         return segments
+
+    def check_written_regions(
+        self, regions: Sequence[MemoryRegion], guarded: Sequence[MemoryRegion], erase: EraseMode,
+    ) -> None:
+        """Reject writes/erases touching ``guarded``; also used by provisioning before it reserves IDs."""
+        check_protected_regions(regions, guarded, erase, self.erase_granularity(), self.name)
 
     async def _prepare(self, request: ProgramRequest, logger: StageLogger) -> tuple[images.Segment, ...] | None:
         """Run the request checks (which may parse a large image) off the event loop."""

@@ -208,4 +208,7 @@ def _parse_mem32_hardware_id(output: str, expected_words: int) -> str:
 def _optional_int(value: str | int | None) -> int | None:
     if value is None or value == "":
         return None
-    return int(str(value), 0)
+    try:
+        return int(str(value), 0)
+    except ValueError:
+        raise HardwareIdError(f"hardware_id_address {value!r} is not an integer or 0x-prefixed hex value") from None
