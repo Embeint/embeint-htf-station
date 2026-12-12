@@ -303,15 +303,19 @@ largest sector of the supported families. On parts with mixed sector sizes
 the image, never a smaller one. Protected-region checks read the image's
 addresses from Intel HEX, `.bin` (with `load_address`), ELF (`PT_LOAD` at the
 load address), S-record, or a `.zip` whose firmware members are all Intel HEX
-(nrfutil multi-image packages; `.json` metadata is ignored). An image that
-cannot be read this way, such as a DFU `.zip` of `.bin`/`.dat`, is rejected
-while protected regions apply; flash the `.hex` instead. The station knows no
+(nrfutil multi-image packages; `.json` metadata is ignored). With configured
+`protected_regions`, an image that cannot be read this way, such as a DFU
+`.zip` of `.bin`/`.dat`, is rejected; flash the `.hex` instead. Images are
+parsed off the event loop, as contiguous chunks. The station knows no
 universal register map: addresses come from product configuration.
 
 Ranges written by `infuse_provisioning` are protected automatically for the
 rest of the run. A later release `firmware_flash` that would write them, or
 range-erase the page holding them, fails before any command runs, as do
-`mcu_erase` and `mcu_recover`. `mcu_erase` and `mcu_recover` also refuse to run
+`mcu_erase` and `mcu_recover`. A release whose layout cannot be read (an nRF91
+modem firmware `.zip` or a DFU package) still flashes with no erase, with a
+warning that it was not checked against those ranges; with any erase it is
+refused. `mcu_erase` and `mcu_recover` also refuse to run
 when the stage configures `protected_regions`, rather than ignoring them. Across
 separate runs (for example rework), configure `protected_regions` on the
 release stage.

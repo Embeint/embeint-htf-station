@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -102,21 +103,35 @@ class CliBackend:
             raise ProgrammingError(f"load_address only applies to raw .bin images, not {request.image.name}")
         if kind in images.BIN_SUFFIXES and request.load_address is None:
             raise ProgrammingError(f"raw binary {request.image.name} requires load_address")
-        if self.requires_segments or request.protected_regions:
+        guarded = request.guarded_regions
+        if self.requires_segments or guarded:
             try:
                 segments = images.load_segments(request.image, request.load_address)
             except ProgrammingError as exc:
-                if not request.protected_regions:
+                if not guarded:
                     raise
-                raise ProgrammingError(
-                    f"protected regions are set, so {request.image.name} must be checked before writing, "
-                    f"but it cannot be: {exc}",
-                ) from None
-        if request.protected_regions:
-            assert segments is not None
+                if self.requires_segments or request.protected_regions or request.erase is not EraseMode.NONE:
+                    raise ProgrammingError(
+                        f"protected regions are set, so {request.image.name} must be checked before writing, "
+                        f"but it cannot be: {exc}",
+                    ) from None
+                segments = None  # only run-recorded regions and no erase: see ProgramRequest.recorded_regions
+        if guarded and segments is not None:
             check_protected_regions(
-                [segment.region for segment in segments], request.protected_regions, request.erase,
+                [segment.region for segment in segments], guarded, request.erase,
                 self.erase_granularity(), self.name,
+            )
+        return segments
+
+    async def _prepare(self, request: ProgramRequest, logger: StageLogger) -> tuple[images.Segment, ...] | None:
+        """Run the request checks (which may parse a large image) off the event loop."""
+        segments = await asyncio.to_thread(self._check_program_request, request)
+        if segments is None and request.recorded_regions:
+            names = ", ".join(region.describe() for region in request.recorded_regions)
+            await logger.log(
+                "warning",
+                f"cannot read the address layout of {request.image.name}, so it is not checked against ranges "
+                f"written earlier in this run ({names}); no erase is requested, so nothing else is erased",
             )
         return segments
 

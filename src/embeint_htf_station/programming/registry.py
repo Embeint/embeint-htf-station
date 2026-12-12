@@ -28,6 +28,10 @@ _BUILTIN: dict[str, BackendFactory] = {
     OpenOcdBackend.name: OpenOcdBackend,
 }
 _REGISTERED: dict[str, BackendFactory] = {}
+
+
+class InvalidBackendError(ProgrammingError, ValueError):
+    """Station-supplied backends collide with a built-in name (also a ValueError)."""
 LEGACY_BACKEND = NrfutilBackend.name
 
 
@@ -43,7 +47,9 @@ def available_backends(extra: Mapping[str, BackendFactory] | None = None) -> dic
     added = {key.strip().lower(): value for key, value in (extra or {}).items()}
     reserved = sorted(key for key in added if not key or key in _BUILTIN)
     if reserved:
-        raise ValueError(f"programming backends cannot replace built-in backends: {', '.join(map(repr, reserved))}")
+        raise InvalidBackendError(
+            f"programming backends cannot replace built-in backends: {', '.join(map(repr, reserved))}",
+        )
     return {**_BUILTIN, **_REGISTERED, **added}
 
 

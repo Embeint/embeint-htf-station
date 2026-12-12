@@ -110,7 +110,7 @@ class EsptoolBackend(CliBackend):
         return tuple([*self.base_args(after), "verify-flash", *self._file_args(files)])
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        segments = self._check_program_request(request)
+        segments = await self._prepare(request, logger)
         assert segments is not None  # .bin and .hex are both parseable
         final_after = "hard-reset" if request.reset_after else "no-reset"
         with tempfile.TemporaryDirectory(prefix="htf-esptool-") as directory:

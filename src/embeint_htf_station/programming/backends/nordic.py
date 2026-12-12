@@ -85,7 +85,7 @@ class NrfutilBackend(CliBackend):
         return super()._check_program_request(replace(request, erase=generic, vendor_erase_mode=None))
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        self._check_program_request(request)
+        await self._prepare(request, logger)
         await self._run(self.program_command(request), logger)
 
     async def erase(self, mode: EraseMode, logger: StageLogger) -> None:

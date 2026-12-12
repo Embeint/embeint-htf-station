@@ -48,6 +48,10 @@ class ProgrammingError(RuntimeError):
     """A programming operation failed or could not be prepared."""
 
 
+class InvalidRegionError(ProgrammingError, ValueError):
+    """A memory region is empty or negative (also a ValueError for existing callers)."""
+
+
 class UnsupportedOperationError(ProgrammingError):
     """The selected backend cannot perform the requested operation."""
 
@@ -70,7 +74,8 @@ class MemoryRegion:
 
     def __post_init__(self) -> None:
         if self.start < 0 or self.end <= self.start:
-            raise ValueError(f"invalid memory region {self.name or ''} 0x{self.start:X}-0x{self.end:X}".strip())
+            span = f"{'-' if self.start < 0 else ''}0x{abs(self.start):X}-{'-' if self.end < 0 else ''}0x{abs(self.end):X}"
+            raise InvalidRegionError(f"invalid memory region {self.name} {span}".replace("  ", " "))
 
     @property
     def size(self) -> int:
@@ -126,9 +131,19 @@ class ProgramRequest:
     verify: bool = True
     reset_after: bool = False
     load_address: int | None = None
+    #: Configured ranges: the image must be readable so every write can be checked.
     protected_regions: tuple[MemoryRegion, ...] = ()
     #: Vendor-specific erase override, e.g. Nordic ``ERASE_CTRL_AP``.
     vendor_erase_mode: str | None = None
+    #: Ranges written earlier in this run (e.g. by ``infuse_provisioning``). They
+    #: are checked whenever the image layout can be read. An image whose layout
+    #: cannot be read (an nRF91 modem or DFU ``.zip``) is still allowed with no
+    #: erase, because nothing outside what the tool writes is erased.
+    recorded_regions: tuple[MemoryRegion, ...] = ()
+
+    @property
+    def guarded_regions(self) -> tuple[MemoryRegion, ...]:
+        return self.protected_regions + self.recorded_regions
 
 
 @dataclass(frozen=True)

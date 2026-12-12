@@ -455,27 +455,55 @@ async def test_release_zip_after_provisioning_is_checked_not_blocked(tmp_path: P
 
     app = write_hex(tmp_path / "app.hex", [data_record(0x0000, b"\x00" * 4)]).read_bytes()
     uicr = write_hex(tmp_path / "uicr.hex", [ela_record(0x00FF), data_record(0x8000, b"\x00" * 4)]).read_bytes()
+    # nRF91 modem firmware and DFU packages have no readable address layout
+    modem = zipped("mfw_nrf91x1.zip", {"manifest.json": b"{}", "firmware.update.image.digest.txt": b"x",
+                                       "firmware.update.image.segments.0.hex": app, "modem.bin": b"\x00"})
+    dfu = zipped("dfu.zip", {"manifest.json": b"{}", "app.bin": b"\x00", "app.dat": b"\x00"})
+    configured = (ProtectedRegionSettings(name="cal", address=0x00FF9000, size=8),)
     cases = [
-        (zipped("release.zip", {"manifest.json": b"{}", "app.hex": app}), None),
-        (zipped("bad.zip", {"manifest.json": b"{}", "app.hex": app, "uicr.hex": uicr}),
+        (zipped("release.zip", {"manifest.json": b"{}", "app.hex": app}), {}, None),
+        (zipped("bad.zip", {"manifest.json": b"{}", "app.hex": app, "uicr.hex": uicr}), {},
          "overlapping protected region Provision:infuse_id"),
-        (zipped("dfu.zip", {"manifest.json": b"{}", "app.bin": b"\x00", "app.dat": b"\x00"}),
+        # run-recorded ranges + no erase: an unreadable image is allowed with a warning
+        (modem, {}, "warning"),
+        (dfu, {}, "warning"),
+        # ...but never with an erase, or when protected_regions are configured explicitly
+        (dfu, {"chip_erase_mode": "ERASE_RANGES_TOUCHED_BY_FIRMWARE"},
          "cannot determine the address layout of app.bin in dfu.zip"),
+        (dfu, {"protected_regions": configured}, "cannot determine the address layout of app.bin in dfu.zip"),
     ]
-    for image, message in cases:
+    for image, extra, message in cases:
         runner.commands.clear()
         logger = Logger()
         stage = FirmwareFlashStage(
-            StageSettings(name="Release", programmer="j", firmware_id="fw", path=image.name),
+            StageSettings(name="Release", programmer="j", firmware_id="fw", path=image.name, **extra),
             {"j": ProgrammerSettings(name="j", kind="jlink")}, Firmware(image), runner,  # type: ignore[arg-type]
         )
         outcome = (await stage.run(logger, context)).outcome
-        if message is None:
+        warnings = [text for level, text in logger.entries if level == "warning"]
+        if message in (None, "warning"):
             assert outcome == "passed", logger.entries
-            assert len(runner.commands) == 1
+            assert len(runner.commands) == 1 and "ERASE_NONE" in " ".join(runner.commands[0])
+            assert bool(warnings) == (message == "warning")
+            if warnings:
+                assert "not checked against ranges written earlier in this run" in warnings[0]
         else:
             assert outcome == "failed" and message in logger.entries[-1][1], logger.entries
             assert runner.commands == []
+
+
+def test_corrupt_zip_member_is_a_programming_error(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.image import load_segments
+
+    path = tmp_path / "release.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("app.hex", write_hex(tmp_path / "a.hex", [data_record(0, b"\x01" * 64)]).read_bytes())
+    raw = bytearray(path.read_bytes())
+    start = raw.index(b":")
+    raw[start + 10] ^= 0x01  # corrupt the stored member so its CRC no longer matches
+    path.write_bytes(bytes(raw))
+    with pytest.raises(ProgrammingError, match="cannot read app.hex in release.zip"):
+        load_segments(path, None)
 
 
 def elf32(segments: list[tuple[int, int, bytes, int]]) -> bytes:
@@ -701,3 +729,30 @@ def test_validation_reset_never_sends_other_probes_to_nrfutil(programmer, messag
     jlink = ProgrammerSettings(name="j", kind="jlink", serial_number=801001234)
     assert _nrfutil_reset_command(settings.model_copy(update={"programmer": "j"}), {"j": jlink}) == (
         "nrfutil", "device", "reset", "--serial-number", "801001234")
+
+
+def test_backend_collisions_fail_at_station_startup_and_bad_regions_fail_stages() -> None:
+    from embeint_htf_station.programming.interface import MemoryRegion as Region
+    from embeint_htf_station.stations.basic import BasicStation
+
+    with pytest.raises(ValueError, match="cannot replace built-in backends: 'nrfutil'"):
+        BasicStation(Settings(org_id="org", station_id="station"), programming_backends={"nrfutil": object})
+    # stage handlers catch ProgrammingError; existing callers may still catch ValueError
+    with pytest.raises(ProgrammingError):
+        Region(0x10, 0x10, "empty")
+    with pytest.raises(ValueError):
+        Region(-1, 0x10)
+
+
+async def test_infuse_provisioning_negative_uicr_address_fails_the_stage(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    stage = InfuseProvisioningStage(
+        StageSettings(name="Provision", kind="infuse_provisioning", programmer="j", provisioning_source="id_pool",
+                      uicr=(UicrWriteSettings(name="id", address=-16, value="1",
+                                              source="literal", width_bits=32),)),
+        {"j": ProgrammerSettings(name="j", kind="jlink")},
+        Settings(org_id="org", station_id="station", firmware_cache_dir=str(tmp_path / "fw")), run_command=runner,
+    )
+    logger = Logger()
+    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    assert runner.commands == []

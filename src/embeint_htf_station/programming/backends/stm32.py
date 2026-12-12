@@ -97,12 +97,11 @@ class Stm32CubeProgrammerBackend(CliBackend):
         return tuple(command)
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        segments = self._check_program_request(request)
-        if request.erase is EraseMode.NONE and request.protected_regions:
-            assert segments is not None  # parsed because protected regions are set
+        segments = await self._prepare(request, logger)
+        if request.erase is EraseMode.NONE and request.guarded_regions and segments is not None:
             try:
                 check_protected_regions(
-                    [segment.region for segment in segments], request.protected_regions, EraseMode.TOUCHED_RANGES,
+                    [segment.region for segment in segments], request.guarded_regions, EraseMode.TOUCHED_RANGES,
                     self.erase_granularity(), self.name,
                 )
             except ProgrammingError as exc:

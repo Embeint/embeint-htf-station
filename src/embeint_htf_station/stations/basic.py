@@ -31,7 +31,7 @@ from embeint_htf_station.stages.infuse_provisioning import InfuseProvisioningSta
 from embeint_htf_station.stages.id_pool import AllocateVariablesStage, CommitVariablesStage
 from embeint_htf_station.stages.http_request import HttpRequestStage
 from embeint_htf_station.stages.infuse_validation import InfuseValidationHook, InfuseValidationStage
-from embeint_htf_station.programming.registry import BackendFactory
+from embeint_htf_station.programming.registry import BackendFactory, available_backends
 from embeint_htf_station.stages.programming import (
     FirmwareFlashStage,
     McuEraseStage,
@@ -83,6 +83,7 @@ class BasicStation:
     ) -> None:
         self._settings = settings
         backends = dict(programming_backends or {})
+        available_backends(backends)  # reject collisions with built-in backends at startup, not mid-run
         self._certificate_renewer = CertificateRenewer(settings)
         self._command_inbox = MessageInbox()
         self._stages = list(settings.stages)

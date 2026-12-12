@@ -103,13 +103,13 @@ class BlhostBackend(CliBackend):
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
         # Protected regions are checked below against the queried sector size;
         # every other field (including vendor_erase_mode) goes through the base checks.
-        segments = self._check_program_request(replace(request, protected_regions=()))
+        segments = await self._prepare(replace(request, protected_regions=(), recorded_regions=()), logger)
         assert segments is not None
         regions = [segment.region for segment in segments]
         granularity = None
         if request.erase is EraseMode.TOUCHED_RANGES:
             granularity = await self.sector_size(logger)  # read-only query
-        check_protected_regions(regions, request.protected_regions, request.erase, granularity, self.name)
+        check_protected_regions(regions, request.guarded_regions, request.erase, granularity, self.name)
 
         if request.erase is EraseMode.ALL:
             await self._command(("flash-erase-all",), logger)

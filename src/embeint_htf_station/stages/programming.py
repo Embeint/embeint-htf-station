@@ -106,8 +106,9 @@ def program_request(
         verify=settings.verify,
         reset_after=settings.reset_after,
         load_address=settings.load_address,
-        protected_regions=protected_regions(settings, context),
+        protected_regions=protected_regions(settings),
         vendor_erase_mode=vendor,
+        recorded_regions=protected_regions(settings, context)[len(settings.protected_regions):],
     )
 
 

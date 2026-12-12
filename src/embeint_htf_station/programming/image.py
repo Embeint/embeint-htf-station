@@ -12,6 +12,7 @@ from __future__ import annotations
 import struct
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,7 +83,7 @@ def _read_text(path: Path) -> str:
 
 
 def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
-    memory: dict[int, int] = {}
+    memory = _Layout(name)
     upper = 0
     finished = False
     for line_no, raw in enumerate(text.splitlines(), start=1):
@@ -103,7 +104,7 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
             raise ProgrammingError(f"{name}:{line_no}: Intel HEX checksum mismatch")
         count, offset, kind, data = record[0], int.from_bytes(record[1:3], "big"), record[3], record[4:-1]
         if kind == 0x00:
-            _store(memory, upper + offset, data, f"{name}:{line_no}")
+            memory.add(upper + offset, data)
         elif kind == 0x01:
             finished = True
         elif kind == 0x02 and count == 2:
@@ -116,36 +117,53 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
             raise ProgrammingError(f"{name}:{line_no}: unsupported Intel HEX record type 0x{kind:02X}")
     if not finished:
         raise ProgrammingError(f"{name}: missing Intel HEX end-of-file record")
-    if not memory:
-        raise ProgrammingError(f"{name}: Intel HEX image contains no data")
-    return _segments(memory)
+    return memory.segments("Intel HEX image contains no data")
 
 
-def _store(memory: dict[int, int], base: int, data: bytes, where: str) -> None:
-    for index, byte in enumerate(data):
-        address = base + index
-        if address in memory and memory[address] != byte:
-            raise ProgrammingError(f"{where}: conflicting data at 0x{address:08X}")
-        memory[address] = byte
-    if len(memory) > MAX_IMAGE_BYTES:
-        raise ProgrammingError(f"{where}: image exceeds {MAX_IMAGE_BYTES} bytes")
+class _Layout:
+    """Image bytes as contiguous chunks; records that continue a chunk extend it in place."""
 
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._chunks: list[tuple[int, bytearray]] = []
+        self._total = 0
 
-def _segments(memory: dict[int, int]) -> tuple[Segment, ...]:
-    segments: list[Segment] = []
-    run: list[int] = []
-    for address in sorted(memory):
-        if run and address != run[-1] + 1:
-            segments.append(Segment(run[0], bytes(memory[item] for item in run)))
-            run = []
-        run.append(address)
-    segments.append(Segment(run[0], bytes(memory[item] for item in run)))
-    return tuple(segments)
+    def add(self, address: int, data: bytes) -> None:
+        if not data:
+            return
+        self._total += len(data)
+        if self._total > MAX_IMAGE_BYTES:
+            raise ProgrammingError(f"{self._name}: image exceeds {MAX_IMAGE_BYTES} bytes")
+        if self._chunks:
+            start, chunk = self._chunks[-1]
+            if start + len(chunk) == address:
+                chunk.extend(data)
+                return
+        self._chunks.append((address, bytearray(data)))
+
+    def segments(self, empty_message: str) -> tuple[Segment, ...]:
+        merged: list[tuple[int, bytearray]] = []
+        for start, data in sorted(self._chunks, key=lambda chunk: chunk[0]):
+            if merged:
+                previous_start, previous = merged[-1]
+                previous_end = previous_start + len(previous)
+                if start <= previous_end:
+                    overlap = min(previous_end, start + len(data)) - start
+                    existing = previous[start - previous_start:start - previous_start + overlap]
+                    if existing != data[:overlap]:
+                        index = next(i for i in range(overlap) if existing[i] != data[i])
+                        raise ProgrammingError(f"{self._name}: conflicting data at 0x{start + index:08X}")
+                    previous.extend(data[overlap:])
+                    continue
+            merged.append((start, data))
+        if not merged:
+            raise ProgrammingError(f"{self._name}: {empty_message}")
+        return tuple(Segment(start, bytes(data)) for start, data in merged)
 
 
 def parse_srec(text: str, name: str = "image") -> tuple[Segment, ...]:
     """Motorola S-record: S1/S2/S3 data records with 16/24/32-bit addresses."""
-    memory: dict[int, int] = {}
+    memory = _Layout(name)
     address_bytes = {"1": 2, "2": 3, "3": 4}
     for line_no, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
@@ -166,13 +184,11 @@ def parse_srec(text: str, name: str = "image") -> tuple[Segment, ...]:
             width = address_bytes[kind]
             if len(record) < width + 2:
                 raise ProgrammingError(f"{name}:{line_no}: S-record too short")
-            _store(memory, int.from_bytes(record[1:1 + width], "big"), record[1 + width:-1], f"{name}:{line_no}")
+            memory.add(int.from_bytes(record[1:1 + width], "big"), record[1 + width:-1])
         elif kind == "4":
             raise ProgrammingError(f"{name}:{line_no}: unsupported S-record type S4")
         # S0 header, S5/S6 counts and S7/S8/S9 start addresses write no memory
-    if not memory:
-        raise ProgrammingError(f"{name}: S-record image contains no data")
-    return _segments(memory)
+    return memory.segments("S-record image contains no data")
 
 
 def parse_elf(data: bytes, name: str = "image") -> tuple[Segment, ...]:
@@ -191,7 +207,7 @@ def parse_elf(data: bytes, name: str = "image") -> tuple[Segment, ...]:
             layout, minimum = order + "IIIIIIII", 32
         if phnum and phentsize < minimum:
             raise ProgrammingError(f"{name}: invalid ELF program header size")
-        segments: list[Segment] = []
+        memory = _Layout(name)
         for index in range(phnum):
             fields = struct.unpack_from(layout, data, phoff + index * phentsize)
             if wide:
@@ -202,25 +218,23 @@ def parse_elf(data: bytes, name: str = "image") -> tuple[Segment, ...]:
                 continue
             if offset + filesz > len(data):
                 raise ProgrammingError(f"{name}: ELF segment {index} extends past the end of the file")
-            segments.append(Segment(paddr, data[offset:offset + filesz]))
+            memory.add(paddr, data[offset:offset + filesz])
     except struct.error:
         raise ProgrammingError(f"{name}: truncated ELF program headers") from None
-    if not segments:
-        raise ProgrammingError(f"{name}: ELF file has no loadable data")
-    return tuple(sorted(segments, key=lambda segment: segment.address))
+    return memory.segments("ELF file has no loadable data")
 
 
 def parse_hex_zip(path: Path) -> tuple[Segment, ...]:
     """Layout of a ZIP whose firmware members are all Intel HEX (``.json`` metadata ignored)."""
     try:
         archive = zipfile.ZipFile(path)
-    except (zipfile.BadZipFile, OSError):
+    except (zipfile.BadZipFile, OSError, EOFError, ValueError):
         raise ProgrammingError(f"{path.name} is not a valid ZIP archive") from None
     with archive:
         members = [info for info in archive.infolist() if not info.is_dir()]
         if len(members) > MAX_ZIP_MEMBERS:
             raise ProgrammingError(f"{path.name} contains more than {MAX_ZIP_MEMBERS} files")
-        memory: dict[int, int] = {}
+        memory = _Layout(path.name)
         hex_members = 0
         for info in members:
             member = Path(info.filename)
@@ -238,13 +252,14 @@ def parse_hex_zip(path: Path) -> tuple[Segment, ...]:
                 text = archive.read(info).decode("ascii")
             except UnicodeDecodeError:
                 raise ProgrammingError(f"{info.filename} in {path.name} is not an ASCII Intel HEX file") from None
-            where = f"{path.name}/{info.filename}"
-            for segment in parse_intel_hex(text, where):
-                _store(memory, segment.address, segment.data, where)
+            except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error) as exc:
+                raise ProgrammingError(f"cannot read {info.filename} in {path.name}: {exc}") from None
+            for segment in parse_intel_hex(text, f"{path.name}/{info.filename}"):
+                memory.add(segment.address, segment.data)
             hex_members += 1
     if not hex_members:
         raise ProgrammingError(f"{path.name} contains no Intel HEX images")
-    return _segments(memory)
+    return memory.segments("contains no Intel HEX data")
 
 
 def coalesce(segments: tuple[Segment, ...], unit: int, fill: int = 0xFF) -> tuple[Segment, ...]:
