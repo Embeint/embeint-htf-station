@@ -12,8 +12,7 @@ from typing import Protocol
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
-from embeint_htf_station.programming.interface import ProgrammingError
-from embeint_htf_station.programming.registry import LEGACY_BACKEND, backend_name
+from embeint_htf_station.programming.registry import LEGACY_BACKEND
 from embeint_htf_station.stages.nrfutil import NrfutilError
 
 
@@ -489,18 +488,18 @@ def _nrfutil_reset_command(
     programmers: Mapping[str, ProgrammerSettings],
 ) -> tuple[str, ...]:
     programmer = _resolve_programmer(settings, programmers)
+    executable = "nrfutil"
     if programmer is not None:
-        # The reset runs nrfutil; never send another backend's probe serial to it.
-        try:
-            backend = backend_name(programmer)
-        except ProgrammingError as exc:
-            raise InfuseValidationError(str(exc)) from None
-        if backend != LEGACY_BACKEND:
+        # The reset runs nrfutil; never send another backend's probe serial to
+        # it. Programmers without a backend keep the legacy behaviour.
+        backend = (programmer.backend or "").strip().lower()
+        if backend and backend != LEGACY_BACKEND:
             raise InfuseValidationError(
                 f"reset_before_capture resets with nrfutil, but programmer {programmer.name} uses backend "
                 f"{backend}; set reset_before_capture: false and reset with an mcu_reset stage instead",
             )
-    command = ["nrfutil", "device", "reset"]
+        executable = programmer.executable or executable
+    command = [executable, "device", "reset"]
     if programmer is not None and programmer.serial_number is not None:
         command.extend(("--serial-number", str(programmer.serial_number)))
     return tuple(command)

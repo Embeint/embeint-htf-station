@@ -723,7 +723,8 @@ async def test_stm32_no_erase_refuses_sharing_a_sector_with_protected_data(tmp_p
 
 @pytest.mark.parametrize(("programmer", "message"), [
     (OPENOCD, "uses backend openocd"),
-    (ProgrammerSettings(name="st", kind="stlink", serial_number="066D"), "unsupported programmer kind"),
+    (ProgrammerSettings(name="st", kind="stlink", backend="stm32cubeprogrammer", serial_number="066D",
+                        target_device="stm32f407vg"), "uses backend stm32cubeprogrammer"),
 ])
 def test_validation_reset_never_sends_other_probes_to_nrfutil(programmer, message) -> None:
     from embeint_htf_station.stages.infuse_validation import InfuseValidationError, _nrfutil_reset_command
@@ -734,6 +735,37 @@ def test_validation_reset_never_sends_other_probes_to_nrfutil(programmer, messag
     jlink = ProgrammerSettings(name="j", kind="jlink", serial_number=801001234)
     assert _nrfutil_reset_command(settings.model_copy(update={"programmer": "j"}), {"j": jlink}) == (
         "nrfutil", "device", "reset", "--serial-number", "801001234")
+
+
+def test_validation_reset_keeps_legacy_kinds_and_uses_configured_nrfutil() -> None:
+    from embeint_htf_station.stages.infuse_validation import _nrfutil_reset_command
+
+    settings = StageSettings(name="validate", kind="infuse_validation_rtt", programmer="p")
+    legacy = ProgrammerSettings(name="p", kind="segger", serial_number=7)  # no backend: unchanged behaviour
+    assert _nrfutil_reset_command(settings, {"p": legacy}) == ("nrfutil", "device", "reset", "--serial-number", "7")
+    configured = ProgrammerSettings(name="p", kind="jlink", backend="nrfutil", executable="/opt/nrfutil/bin/nrfutil")
+    assert _nrfutil_reset_command(settings, {"p": configured})[0] == "/opt/nrfutil/bin/nrfutil"
+
+
+def test_efuse_summary_with_unexpected_shapes_is_an_efuse_error() -> None:
+    from embeint_htf_station.programming.backends.esp_efuse import EfuseError
+
+    text = json.dumps({"MAC": "24:0a:c4:11:22:33 (OK)", "BLOCK_USR_DATA": "00 " * 32})
+    with pytest.raises(EfuseError, match="unexpected format"):
+        parse_summary(text, layout_for("esp32s3"))
+
+
+def test_intel_hex_extended_segment_records_wrap_within_the_segment() -> None:
+    from embeint_htf_station.programming.image import parse_intel_hex
+
+    def record(offset: int, kind: int, payload: bytes) -> str:
+        body = bytes([len(payload)]) + offset.to_bytes(2, "big") + bytes([kind]) + payload
+        return ":" + (body + bytes([(-sum(body)) & 0xFF])).hex().upper()
+
+    text = "\n".join([record(0, 0x02, b"\x10\x00"), record(0xFFFC, 0x00, bytes(range(8))), ":00000001FF"])
+    segments = parse_intel_hex(text)
+    # segment base 0x10000: bytes 4..7 wrap to the start of the segment, not past its end
+    assert [(s.address, s.data) for s in segments] == [(0x10000, bytes(range(4, 8))), (0x1FFFC, bytes(range(4)))]
 
 
 def test_backend_collisions_fail_at_station_startup_and_bad_regions_fail_stages() -> None:

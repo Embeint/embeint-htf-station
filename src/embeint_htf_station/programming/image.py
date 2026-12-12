@@ -85,6 +85,7 @@ def _read_text(path: Path) -> str:
 def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
     memory = _Layout(name)
     upper = 0
+    segmented = False
     finished = False
     for line_no, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
@@ -104,13 +105,19 @@ def parse_intel_hex(text: str, name: str = "image") -> tuple[Segment, ...]:
             raise ProgrammingError(f"{name}:{line_no}: Intel HEX checksum mismatch")
         count, offset, kind, data = record[0], int.from_bytes(record[1:3], "big"), record[3], record[4:-1]
         if kind == 0x00:
-            memory.add(upper + offset, data)
+            if segmented and offset + len(data) > 0x10000:
+                # Extended segment addressing wraps within the 64 KiB segment.
+                head = 0x10000 - offset
+                memory.add(upper + offset, data[:head])
+                memory.add(upper, data[head:])
+            else:
+                memory.add(upper + offset, data)
         elif kind == 0x01:
             finished = True
         elif kind == 0x02 and count == 2:
-            upper = int.from_bytes(data, "big") << 4
+            upper, segmented = int.from_bytes(data, "big") << 4, True
         elif kind == 0x04 and count == 2:
-            upper = int.from_bytes(data, "big") << 16
+            upper, segmented = int.from_bytes(data, "big") << 16, False
         elif kind in {0x03, 0x05} and count == 4:
             continue  # start address records do not write memory
         else:

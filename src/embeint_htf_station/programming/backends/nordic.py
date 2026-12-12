@@ -72,6 +72,9 @@ class NrfutilBackend(CliBackend):
     def program_command(self, request: ProgramRequest) -> tuple[str, ...]:
         mode = request.vendor_erase_mode or _GENERIC_TO_NORDIC[request.erase]
         options = [f"chip_erase_mode={mode}", f"verify={'VERIFY_READ' if request.verify else 'VERIFY_NONE'}"]
+        # `nrfutil device program --help` (nrfutil-device 2.16): "reset=...RESET_DEFAULT...
+        # Set post-program reset action. Default: RESET_NONE". Omitting it keeps
+        # the pre-#31 command for reset_after: false and works on older versions.
         if request.reset_after:
             options.append("reset=RESET_DEFAULT")
         return self.device_command(("program", "--firmware", str(request.image), "--options", ",".join(options)))

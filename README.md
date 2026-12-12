@@ -457,9 +457,11 @@ station never write-protects or read-protects the block.
   nrfutil's implicit `ERASE_ALL`. Stations that relied on it must set
   `erase_mode: all` (or `chip_erase_mode: ERASE_ALL`) explicitly. There is no
   compatibility switch that restores an implicit erase.
-- `infuse_validation_rtt` with `reset_before_capture` still resets with nrfutil,
-  and now rejects a programmer on any other backend instead of passing that
-  probe's serial number to nrfutil. Use an `mcu_reset` stage there instead.
+- `infuse_validation_rtt` with `reset_before_capture` still resets with nrfutil
+  (the programmer's `executable` when set). It now rejects a programmer whose
+  `backend` names another tool instead of passing that probe's serial number to
+  nrfutil; use an `mcu_reset` stage there instead. Programmers without a
+  `backend` behave as before.
 - Every tool invocation now has a timeout (`timeout_seconds`, default 600 s,
   up to 3600 s), including legacy nrfutil stages that previously had none.
   Raise it on the programmer for slow operations such as nRF91 modem firmware

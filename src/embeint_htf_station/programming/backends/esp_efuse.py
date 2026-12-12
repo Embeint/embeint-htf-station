@@ -95,9 +95,20 @@ def summary_json(stdout: str) -> dict[str, Any]:
     return data
 
 
+def _field(data: dict[str, Any], name: str) -> str | None:
+    """``value`` of one summary field; espefuse reports each as an object."""
+    field = data.get(name)
+    if field is None:
+        return None
+    if not isinstance(field, dict):
+        raise EfuseError(f"espefuse summary field {name} has an unexpected format")
+    value = field.get("value")
+    return None if value is None else str(value)
+
+
 def parse_factory_mac(data: dict[str, Any]) -> str:
     """Factory MAC as 12 lowercase hex digits; espefuse appends a CRC/OK status."""
-    value = str((data.get("MAC") or {}).get("value", ""))
+    value = _field(data, "MAC") or ""
     match = _MAC.match(value)
     if match is None or "OK" not in value:
         raise EfuseError(f"espefuse did not report a valid factory MAC ({value or 'missing'})")
@@ -106,14 +117,13 @@ def parse_factory_mac(data: dict[str, Any]) -> str:
 
 def parse_summary(stdout: str, layout: InfuseIdLayout) -> EfuseState:
     data = summary_json(stdout)
-    tokens = str((data.get(layout.block) or {}).get("value", "")).split()
+    tokens = (_field(data, layout.block) or "").split()
     if len(tokens) != BLOCK_SIZE or not all(re.fullmatch(r"[0-9a-fA-F]{2}", token) for token in tokens):
         raise EfuseError(f"espefuse did not report {layout.block} as {BLOCK_SIZE} bytes")
-    coding = (data.get("CODING_SCHEME") or {}).get("value")
     return EfuseState(
         factory_mac=parse_factory_mac(data),
         block=bytes(int(token, 16) for token in tokens),
-        coding_scheme=str(coding) if coding is not None else None,
+        coding_scheme=_field(data, "CODING_SCHEME"),
     )
 
 

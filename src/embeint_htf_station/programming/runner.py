@@ -65,13 +65,18 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
                 pending = _last_redraw(pending)[-MAX_LINE:]  # bounded memory without a newline
         await emit(pending, level, capture)
 
+    readers = [asyncio.create_task(stream(process.stdout, "info", True)),
+               asyncio.create_task(stream(process.stderr, "warning", False))]
     try:
-        await asyncio.gather(stream(process.stdout, "info", True), stream(process.stderr, "warning", False))
+        await asyncio.gather(*readers)
         exit_code = await process.wait()
     except BaseException:
         # Cancellation, timeout or any streaming/logging failure: never leave the
-        # tool running and holding the probe.
+        # tool running and holding the probe, nor a reader logging after return.
+        for reader in readers:
+            reader.cancel()
         await terminate_process(process)
+        await asyncio.gather(*readers, return_exceptions=True)
         raise
     if _HAS_GROUPS and _group_alive(process):
         # The tool exited but left helpers in its group (they may hold the probe).
