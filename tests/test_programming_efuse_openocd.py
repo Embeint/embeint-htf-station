@@ -1325,3 +1325,80 @@ async def test_blhost_non_list_property_response_is_a_programming_error() -> Non
 
     with pytest.raises(ProgrammingError, match="valid flash sector size"):
         await BlhostBackend(programmer, FakeRunner(respond=respond)).sector_size(Logger())
+
+
+# -- sixteenth review round --------------------------------------------------
+
+async def test_unstoppable_tool_never_replaces_the_callers_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from embeint_htf_station.programming import runner
+
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)",
+                                                   start_new_session=True)
+    monkeypatch.setattr(runner, "_group_alive", lambda _process: False)
+
+    def refuse() -> None:
+        raise PermissionError(1, "Operation not permitted")  # e.g. a root-owned tool
+
+    monkeypatch.setattr(process, "terminate", refuse)
+    monkeypatch.setattr(process, "kill", refuse)
+    await runner.terminate_process(process)  # returns instead of raising
+    process.send_signal(9)
+    await process.wait()
+
+
+async def test_cancelled_identity_read_starts_no_further_tools() -> None:
+    from embeint_htf_station.programming.backends.espressif import EsptoolBackend
+
+    started = asyncio.Event()
+
+    async def hang(args, _logger):
+        if "summary" in args:
+            started.set()
+            await asyncio.sleep(60)
+        return None
+
+    calls: list[tuple[str, ...]] = []
+
+    async def runner_(args, logger):
+        calls.append(tuple(args))
+        return await hang(args, logger)
+
+    task = asyncio.create_task(EsptoolBackend(ESP_S3, runner_).read_identity(Logger()))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert [call[-1] for call in calls] == ["json"]  # only the espefuse summary; no restart after abort
+
+
+@pytest.mark.parametrize("kind", ["stlink", "serial", "cmsis-dap", "usb"])
+def test_validation_reset_rejects_other_backends_probe_kinds(kind: str) -> None:
+    from embeint_htf_station.stages.infuse_validation import InfuseValidationError, _nrfutil_reset_command
+
+    settings = StageSettings(name="validate", kind="infuse_validation_rtt", programmer="p")
+    with pytest.raises(InfuseValidationError, match="resets with nrfutil"):
+        _nrfutil_reset_command(settings, {"p": ProgrammerSettings(name="p", kind=kind, serial_number="066D")})
+
+
+def test_recorded_only_regions_name_the_real_cause(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.backends.nordic import NrfutilBackend
+
+    image = tmp_path / "dfu.zip"
+    with zipfile.ZipFile(image, "w") as archive:
+        archive.writestr("app.bin", b"\x00")
+    request = ProgramRequest(image, EraseMode.TOUCHED_RANGES, recorded_regions=(MemoryRegion(0x10001000, 0x10001008),))
+    with pytest.raises(ProgrammingError, match="ranges written earlier in this run are protected"):
+        NrfutilBackend(ProgrammerSettings(name="j", kind="jlink"))._check_program_request(request)
+
+
+def test_register_backend_errors_are_programming_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from embeint_htf_station.programming import registry
+
+    monkeypatch.setattr(registry, "_REGISTERED", {})
+    with pytest.raises(ProgrammingError):
+        registry.register_backend("nrfutil", lambda p, r: None)  # type: ignore[arg-type,return-value]
+    registry.register_backend("mytool", lambda p, r: None)  # type: ignore[arg-type,return-value]
+    with pytest.raises(ProgrammingError, match="conflict with registered backends: 'mytool'"):
+        registry.available_backends({"mytool": lambda p, r: None})  # type: ignore[dict-item]

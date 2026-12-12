@@ -115,9 +115,10 @@ class CliBackend:
                 if not guarded:
                     raise
                 if self.requires_segments or request.protected_regions or request.erase is not EraseMode.NONE:
+                    cause = ("protected_regions are configured" if request.protected_regions
+                             else "ranges written earlier in this run are protected")
                     raise ProgrammingError(
-                        f"protected regions are set, so {request.image.name} must be checked before writing, "
-                        f"but it cannot be: {exc}",
+                        f"{cause}, so {request.image.name} must be checked before writing, but it cannot be: {exc}",
                     ) from None
                 segments = None  # only run-recorded regions and no erase: see ProgramRequest.recorded_regions
         if guarded and segments is not None:

@@ -147,13 +147,17 @@ class EsptoolBackend(CliBackend):
     async def read_identity(self, logger: StageLogger) -> str:
         from embeint_htf_station.programming.backends.esp_efuse import espefuse_args, parse_factory_mac, summary_json
 
+        # espefuse (5.x) has --before but no --after: it leaves the chip in the
+        # ROM bootloader, so restart it into its firmware on success or error.
+        # Not on cancellation: an aborted stage starts no further tools.
         try:
             output = await self._run((*espefuse_args(self), "summary", "--format", "json"), logger)
-            return parse_factory_mac(summary_json(output.stdout))
-        finally:
-            # espefuse (5.x) has --before but no --after: it leaves the chip in the
-            # ROM bootloader, so restart it into its firmware whatever happened.
+            mac = parse_factory_mac(summary_json(output.stdout))
+        except Exception:
             await self.restart_after_espefuse(logger)
+            raise
+        await self.restart_after_espefuse(logger)
+        return mac
 
     async def restart_after_espefuse(self, logger: StageLogger) -> None:
         """Best effort: a failed restart is logged, never raised over the real outcome."""

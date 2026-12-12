@@ -12,7 +12,7 @@ from typing import Protocol
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
-from embeint_htf_station.programming.registry import LEGACY_BACKEND
+from embeint_htf_station.programming.registry import LEGACY_BACKEND, builtin_capabilities
 from embeint_htf_station.stages.nrfutil import NrfutilError
 
 
@@ -22,6 +22,14 @@ _INFUSE_LINE = re.compile(
 _SUCCESS_LINE = re.compile(r"Complete with (?P<passed>\d+)/(?P<total>\d+) passed")
 _MAX_OUTPUT_LINE_BYTES = 64 * 1024
 _OUTPUT_CHUNK_BYTES = 4096
+
+
+#: Probe kinds that belong to another built-in backend (ST-LINK, serial ROM
+#: loaders, CMSIS-DAP). Unknown kinds without a backend keep the legacy reset.
+_OTHER_BACKEND_KINDS = frozenset(
+    kind for capabilities in builtin_capabilities() if capabilities.backend != LEGACY_BACKEND
+    for kind in capabilities.probe_kinds
+) - {"jlink"}
 
 
 class InfuseValidationError(RuntimeError):
@@ -493,6 +501,9 @@ def _nrfutil_reset_command(
         # The reset runs nrfutil; never send another backend's probe serial to
         # it. Programmers without a backend keep the legacy behaviour.
         backend = (programmer.backend or "").strip().lower()
+        kind = programmer.kind.strip().lower().replace("_", "-")
+        if not backend and kind in _OTHER_BACKEND_KINDS:
+            backend = f"for kind {programmer.kind}"
         if backend and backend != LEGACY_BACKEND:
             raise InfuseValidationError(
                 f"reset_before_capture resets with nrfutil, but programmer {programmer.name} uses backend "

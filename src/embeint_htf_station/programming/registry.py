@@ -39,7 +39,7 @@ def register_backend(name: str, factory: BackendFactory) -> None:
     """Register a station-specific backend (another vendor tool or family)."""
     key = name.strip().lower()
     if not key or key in _BUILTIN:
-        raise ValueError(f"cannot register programming backend {name!r}")
+        raise InvalidBackendError(f"cannot register programming backend {name!r}")
     _REGISTERED[key] = factory
 
 
@@ -49,6 +49,11 @@ def available_backends(extra: Mapping[str, BackendFactory] | None = None) -> dic
     if reserved:
         raise InvalidBackendError(
             f"programming backends cannot replace built-in backends: {', '.join(map(repr, reserved))}",
+        )
+    registered = sorted(key for key in added if key in _REGISTERED and added[key] is not _REGISTERED[key])
+    if registered:
+        raise InvalidBackendError(
+            f"programming backends conflict with registered backends: {', '.join(map(repr, registered))}",
         )
     return {**_BUILTIN, **_REGISTERED, **added}
 

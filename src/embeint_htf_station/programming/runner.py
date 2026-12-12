@@ -201,28 +201,14 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
     Without process groups (Windows) only the tool itself can be stopped.
     """
     if not _HAS_GROUPS:
-        if process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
-            except TimeoutError:
-                process.kill()
-                await _exited(process)
+        await _stop_tool_only(process)
         return
     if not _group_alive(process):
         if process.returncode is not None:
             return  # tool gone and no helpers: nothing to signal
         # The group cannot be signalled (setuid/sudo wrapper, or the tool moved to
         # another group): stop the tool itself, still bounded.
-        process.terminate()
-        try:
-            await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
-        except TimeoutError:
-            process.kill()
-            try:
-                await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
-            except TimeoutError:
-                pass  # cannot be stopped from here (e.g. root-owned); do not hang the stage
+        await _stop_tool_only(process)
         return
     _signal_group(process, signal.SIGTERM)
     loop = asyncio.get_running_loop()
@@ -234,6 +220,22 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
         await asyncio.sleep(_POLL_SECONDS)
     _signal_group(process, signal.SIGKILL)
     await _exited(process)
+
+
+async def _stop_tool_only(process: asyncio.subprocess.Process) -> None:
+    """terminate(), then kill(); bounded, and never raises over the caller's own error."""
+    for stop in (process.terminate, process.kill):
+        if process.returncode is not None:
+            return
+        try:
+            stop()
+        except (ProcessLookupError, PermissionError, OSError):
+            return  # gone, or cannot be stopped from here (e.g. root-owned)
+        try:
+            await asyncio.wait_for(_exited(process), timeout=TERMINATE_GRACE_SECONDS)
+            return
+        except TimeoutError:
+            continue
 
 
 _HAS_GROUPS = hasattr(os, "killpg") and hasattr(signal, "SIGKILL")

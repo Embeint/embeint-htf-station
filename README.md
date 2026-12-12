@@ -468,9 +468,10 @@ station never write-protects or read-protects the block.
   implicit erase.
 - `infuse_validation_rtt` with `reset_before_capture` still resets with nrfutil
   (the programmer's `executable` when set). It now rejects a programmer whose
-  `backend` names another tool instead of passing that probe's serial number to
-  nrfutil; use an `mcu_reset` stage there instead. Programmers without a
-  `backend` behave as before.
+  `backend` names another tool, or whose kind belongs to another built-in
+  backend (`stlink`, `serial`, `usb`, `cmsis-dap`), instead of passing that
+  probe's serial number to nrfutil; use an `mcu_reset` stage there instead.
+  Other programmers without a `backend` behave as before.
 - Every tool invocation now has a timeout (`timeout_seconds`, default 600 s,
   up to 3600 s), including legacy nrfutil stages that previously had none.
   Raise it on the programmer for slow operations such as nRF91 modem firmware

@@ -74,10 +74,13 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         await logger.log("info", f"Infuse ID location: {efuse.layout.block} offset {efuse.layout.offset}, 8 bytes LE")
         # espefuse (5.x) has no --after option and leaves the chip in the ROM
         # bootloader, so restart it into its firmware whatever the outcome.
+        # Restart on success or error; an aborted (cancelled) stage starts no further tools.
         try:
             await self._provision_chip(logger, context, backend, efuse, programmer)
-        finally:
+        except Exception:
             await backend.restart_after_espefuse(logger)
+            raise
+        await backend.restart_after_espefuse(logger)
 
     async def _provision_chip(
         self, logger: StageLogger, context: StageContext, backend: EsptoolBackend, efuse: EspEfuse,
