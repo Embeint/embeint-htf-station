@@ -3,6 +3,21 @@
 A runner is ``async (args, logger) -> CommandOutput | None`` and raises on a
 non-zero exit. Tests inject fakes; legacy runners returning ``None`` remain
 valid because backends that need output treat ``None`` as empty output.
+
+The tool is started in its own process group. Completion is the tool's own
+exit, not end of output, because vendor CLIs start helpers (nrfutil runs
+nrfutil-device, J-Link software may start servers) that can inherit and hold
+the pipes. After the tool exits:
+
+* helpers still in its process group are stopped (they may hold the probe);
+* the rest of its output is logged, however slowly the log sink accepts it;
+* if output stays idle and open because a helper outside the group holds the
+  pipes, reading stops: everything the tool wrote before exiting has already
+  been read, so its exit status stands.
+
+On timeout, cancellation or a logging failure the whole group is stopped.
+Once the group has been seen empty after the tool exited it is never signalled
+again, because its ID may be reused by an unrelated process group.
 """
 from __future__ import annotations
 
@@ -22,13 +37,11 @@ MAX_CAPTURED_OUTPUT = 256 * 1024
 #: Longest logged line. Progress bars redraw with ``\r`` and may never send ``\n``.
 MAX_LINE = 8 * 1024
 READ_CHUNK = 64 * 1024
-#: After the tool exits, how long its output may take to drain. A helper that
-#: inherited the pipes and keeps them open is stopped after this.
-DRAIN_SECONDS = 1.0
-#: Upper bound for logging the rest of a finished tool's output. Reached only
-#: when a helper outside the process group (daemonized) keeps the pipes open.
-OUTPUT_DRAIN_LIMIT_SECONDS = 60.0
+#: After the tool exits, output idle this long (nothing read, nothing being
+#: logged) with no helpers left in the group means a detached helper holds it.
+IDLE_OUTPUT_SECONDS = 1.0
 TERMINATE_GRACE_SECONDS = 5.0
+_POLL_SECONDS = 0.05
 
 
 class CommandFailedError(ProgrammingError):
@@ -36,6 +49,20 @@ class CommandFailedError(ProgrammingError):
         super().__init__(f"{tool} exited with status {exit_code}")
         self.tool = tool
         self.exit_code = exit_code
+
+
+class _Activity:
+    """When output was last read or logged, and whether a log call is in progress."""
+
+    def __init__(self) -> None:
+        self.last = asyncio.get_running_loop().time()
+        self.busy = 0
+
+    def touch(self) -> None:
+        self.last = asyncio.get_running_loop().time()
+
+    def idle_for(self) -> float:
+        return 0.0 if self.busy else asyncio.get_running_loop().time() - self.last
 
 
 async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput:
@@ -48,6 +75,7 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
     )
     captured: list[str] = []
     size = 0
+    activity = _Activity()
 
     async def emit(raw: bytes, level: str, capture: bool) -> None:
         nonlocal size
@@ -55,7 +83,12 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
         text = _last_redraw(raw)[-MAX_LINE:].decode("utf-8", errors="replace").rstrip()
         if not text:
             return
-        await logger.log(level, text)
+        activity.busy += 1
+        try:
+            await logger.log(level, text)
+        finally:
+            activity.busy -= 1
+            activity.touch()
         if capture and size < MAX_CAPTURED_OUTPUT:
             captured.append(text)
             size += len(text) + 1
@@ -65,6 +98,7 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
             return
         pending = b""
         while chunk := await reader.read(READ_CHUNK):
+            activity.touch()
             *lines, pending = (pending + chunk).split(b"\n")
             for line in lines:
                 await emit(line, level, capture)
@@ -77,35 +111,14 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
                asyncio.create_task(stream(process.stderr, "warning", False))]
     waiter = asyncio.create_task(_exited(process))
     try:
-        # Wait for the tool itself, not for end of output: a helper that inherited
-        # the pipes would otherwise make a finished command look hung.
-        pending: set[asyncio.Task[Any]] = {waiter, *readers}
+        waiting: set[asyncio.Task[Any]] = {waiter, *readers}
         while not waiter.done():
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 if task is not waiter:
                     task.result()  # a reader failure stops the tool below
         exit_code = waiter.result()
-        _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
-        if _HAS_GROUPS and _group_alive(process):
-            # The tool exited but left helpers in its group (they may hold the
-            # probe, and the pipes). Stopping them closes the pipes.
-            await logger.log("warning", f"{tool} left helper processes running; stopping them")
-            await terminate_process(process)
-            _, draining = await asyncio.wait(readers, timeout=DRAIN_SECONDS)
-        elif draining:
-            # Nothing else in the group holds the pipes: output is still being
-            # logged, so read all of it (the tool's timeout still applies).
-            _, draining = await asyncio.wait(readers, timeout=OUTPUT_DRAIN_LIMIT_SECONDS)
-        if draining:
-            for reader in draining:
-                reader.cancel()
-            await asyncio.gather(*draining, return_exceptions=True)
-            raise ProgrammingError(
-                f"{tool} exited, but its output stayed open (a detached helper process?); output is incomplete",
-            )
-        for reader in readers:
-            reader.result()  # raise a reader's logging/streaming failure
+        await _finish_output(process, readers, activity, logger, tool)
     except BaseException:
         # Cancellation, timeout or any streaming/logging failure: never leave the
         # tool running and holding the probe, nor a reader logging after return.
@@ -119,6 +132,43 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
     return CommandOutput("\n".join(captured))
 
 
+async def _finish_output(
+    process: asyncio.subprocess.Process,
+    readers: list[asyncio.Task[None]],
+    activity: _Activity,
+    logger: StageLogger,
+    tool: str,
+) -> None:
+    """After the tool exited: stop its helpers and log the rest of its output."""
+    helpers_stopped = False
+    while True:
+        _, pending = await asyncio.wait(readers, timeout=IDLE_OUTPUT_SECONDS)
+        if not pending:
+            break
+        if not helpers_stopped and _group_alive(process):
+            # Helpers left in the tool's group may hold the probe and the pipes.
+            await logger.log("warning", f"{tool} left helper processes running; stopping them")
+            await terminate_process(process)
+            helpers_stopped = True
+            continue
+        if activity.idle_for() >= IDLE_OUTPUT_SECONDS:
+            # Nothing to read and nothing being logged, yet the pipes are open: a
+            # helper outside the group holds them. The tool's own output is done.
+            await logger.log("warning", f"{tool} exited but a detached process keeps its output open; "
+                                        "stopped reading")
+            for reader in pending:
+                reader.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            break
+    if not helpers_stopped and _group_alive(process):
+        # Helpers that closed their output but stayed in the group.
+        await logger.log("warning", f"{tool} left helper processes running; stopping them")
+        await terminate_process(process)
+    for reader in readers:
+        if not reader.cancelled():
+            reader.result()  # raise a reader's logging/streaming failure
+
+
 async def _exited(process: asyncio.subprocess.Process) -> int:
     """Exit status of the tool itself.
 
@@ -126,7 +176,7 @@ async def _exited(process: asyncio.subprocess.Process) -> int:
     never happens while a helper holds them; ``returncode`` is set at exit.
     """
     while process.returncode is None:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(_POLL_SECONDS)
     return process.returncode
 
 
@@ -135,15 +185,10 @@ def _last_redraw(raw: bytes) -> bytes:
 
 
 async def terminate_process(process: asyncio.subprocess.Process) -> None:
-    """Stop a tool and its helper processes.
+    """Stop a tool and the helpers in its process group; always bounded.
 
-    Vendor CLIs often start helpers (nrfutil runs nrfutil-device) that can
-    outlive the launcher and keep the probe open, so the whole process group is
-    signalled even when the launcher has already exited. Without process groups
-    (Windows) only the tool itself can be stopped.
+    Without process groups (Windows) only the tool itself can be stopped.
     """
-    # Process.wait() also waits for the pipes, which a helper may hold; poll
-    # the tool's own exit status instead so termination is always bounded.
     if not _HAS_GROUPS:
         if process.returncode is None:
             process.terminate()
@@ -153,39 +198,55 @@ async def terminate_process(process: asyncio.subprocess.Process) -> None:
                 process.kill()
                 await _exited(process)
         return
+    if not _group_alive(process):
+        await _exited(process)  # tool gone (or going) and no helpers: nothing to signal
+        return
     _signal_group(process, signal.SIGTERM)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TERMINATE_GRACE_SECONDS
     while loop.time() < deadline:
-        if process.returncode is not None and not _group_alive(process):
+        if not _group_alive(process):
+            await _exited(process)
             return
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(_POLL_SECONDS)
     _signal_group(process, signal.SIGKILL)
     await _exited(process)
 
 
 _HAS_GROUPS = hasattr(os, "killpg") and hasattr(signal, "SIGKILL")
+_GROUP_GONE = "_htf_process_group_gone"
 
 
 def _group_alive(process: asyncio.subprocess.Process) -> bool:
+    """Whether the tool's process group still has members we may signal.
+
+    Once the tool has exited and its group was seen empty, the group ID may be
+    reused by an unrelated group, so it is never probed or signalled again.
+    """
+    if not _HAS_GROUPS or getattr(process, _GROUP_GONE, False):
+        return False
     try:
         os.killpg(process.pid, 0)
-    except PermissionError:
-        return True  # members exist; signalling them may still fail, which is handled
-    except (ProcessLookupError, OSError):
+    except (ProcessLookupError, PermissionError, OSError):
+        # PermissionError: the members are not ours, so not our helpers.
+        if process.returncode is not None:
+            setattr(process, _GROUP_GONE, True)
         return False
     return True
 
 
 def _signal_group(process: asyncio.subprocess.Process, sig: signal.Signals) -> None:
-    try:
-        os.killpg(process.pid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
-        if process.returncode is None:
-            try:
-                process.send_signal(sig)
-            except ProcessLookupError:
-                pass
+    if not getattr(process, _GROUP_GONE, False):
+        try:
+            os.killpg(process.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if process.returncode is None:
+        try:
+            process.send_signal(sig)
+        except ProcessLookupError:
+            pass
 
 
 async def run_with_timeout(

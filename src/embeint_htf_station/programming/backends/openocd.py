@@ -157,6 +157,8 @@ class OpenOcdBackend(CliBackend):
         await self._run(self.program_command(request), logger)
 
     async def erase(self, mode: EraseMode, logger: StageLogger) -> None:
+        # The core stays halted on purpose: after a full erase there is no
+        # firmware to run, and resuming would only fault on erased flash.
         self._require_standalone_erase(mode)
         await self._run(self.command("reset init", _ERASE_ALL_BANKS), logger)
 

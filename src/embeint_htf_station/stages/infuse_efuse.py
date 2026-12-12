@@ -97,6 +97,10 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             check_burnable(state, efuse.layout, efuse.chip)  # before reserving or allocating an ID
 
         raw_id, reservation = await self._infuse_id(state.factory_mac, programmer, context)
+        if reservation is not None:
+            # Until it is recorded below, a claimed row must stay traceable from the run.
+            context.set_output(self._settings.name, "efuse.claimed_reservation",
+                               reservation.reservation_ids.get(INFUSE_ID_KEY, ""))
         claimed = (
             f"; ID pool reservation {reservation.reservation_ids.get(INFUSE_ID_KEY)} for DUT ID {context.dut_id} "
             "was claimed and must be reconciled" if reservation is not None else ""

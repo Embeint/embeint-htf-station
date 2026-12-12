@@ -1166,5 +1166,57 @@ async def test_unusable_pool_value_names_the_claimed_reservation(monkeypatch: py
     pool(monkeypatch, "0")
     stage, _runner = efuse_stage(EfuseChip(), provisioning_source="id_pool")
     logger = Logger()
-    assert (await stage.run(logger, StageContext("DUT"))).outcome == "failed"
+    context = StageContext("DUT")
+    assert (await stage.run(logger, context)).outcome == "failed"
     assert "reservation 6f0d1c2e-0000-4000-8000-000000000001 for DUT ID DUT" in logger.entries[-1][1]
+    # ...and stays traceable in the run's outputs, not only in the log
+    assert context.get_output_value("efuse.claimed_reservation") == "6f0d1c2e-0000-4000-8000-000000000001"
+
+
+# -- thirteenth review round -------------------------------------------------
+
+async def test_detached_helper_holding_the_pipes_keeps_a_successful_exit(tmp_path: Path) -> None:
+    import os
+    import sys
+    import time
+
+    from embeint_htf_station.programming.runner import run_command
+
+    marker = tmp_path / "daemon.pid"
+    # The daemon leaves the tool's process group (new session) but inherits its pipes.
+    script = (
+        "import subprocess, sys\n"
+        "d = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)\n"
+        f"open({str(marker)!r}, 'w').write(str(d.pid))\n"
+        "print('programmed', flush=True)\n"
+    )
+    logger = Logger()
+    started = time.monotonic()
+    try:
+        output = await run_command((sys.executable, "-c", script), logger)
+        assert output.stdout == "programmed" and time.monotonic() - started < 10
+        assert any("detached process keeps its output open" in text for _level, text in logger.entries)
+    finally:
+        os.kill(int(marker.read_text()), 9)  # not ours to stop: it left the group
+
+
+async def test_empty_group_is_never_signalled_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+    import sys
+
+    from embeint_htf_station.programming import runner
+
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass", start_new_session=True)
+    await process.wait()
+    calls: list[tuple[int, int]] = []
+    real_killpg = runner.os.killpg
+
+    def killpg(pgid: int, sig: int) -> None:
+        calls.append((pgid, sig))
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(runner.os, "killpg", killpg)
+    assert runner._group_alive(process) is False  # probe finds the group empty once
+    await runner.terminate_process(process)
+    runner._signal_group(process, signal.SIGTERM)
+    assert calls == [(process.pid, 0)]

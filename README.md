@@ -431,6 +431,8 @@ a new DUT ID claims a new row, which the stage refuses.
 Outputs: `provisioning.infuse_id` (the API value, or the pool value exactly as
 reserved, so a later `commit_variables` stage matches), `efuse.infuse_id`
 (`0x` + 16 hex digits) and `efuse.status` (`burned` or `already_provisioned`).
+With the ID pool, `efuse.claimed_reservation` names the reserved row as soon as
+it is claimed, so a row claimed by a failed run can be reconciled.
 `espefuse` is taken from next to the programmer's `executable` (for example
 `/opt/esptool/esptool.py` → `/opt/esptool/espefuse.py`), otherwise from `PATH`.
 
@@ -470,7 +472,9 @@ station never write-protects or read-protects the block.
   up to 3600 s), including legacy nrfutil stages that previously had none.
   Raise it on the programmer for slow operations such as nRF91 modem firmware
   updates at low probe speeds. Timeout or stage cancellation terminates the
-  tool's process group.
+  tool's process group. A command is complete when the tool itself exits:
+  helpers left in its process group are stopped, and a detached helper that
+  keeps the tool's output open no longer makes a finished command hang.
 
 ### Adding a backend
 
