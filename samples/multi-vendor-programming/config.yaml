@@ -1,0 +1,133 @@
+mqtt:
+  # Development only; use the production example for external stations.
+  transport: ${HTF_MQTT_TRANSPORT:-plaintext}
+
+# One lane per vendor backend. Replace serial numbers, ports, firmware IDs and
+# addresses with the values for your jig. Programming never erases unless a
+# stage sets erase_mode (or the Nordic chip_erase_mode) explicitly.
+station:
+  org_id: ${HTF_ORG_ID}
+  station_id: ${HTF_STATION_ID}
+
+programmers:
+  - name: nordic
+    kind: jlink
+    backend: nrfutil
+    serial_number: 1057791939
+    target_device: nrf9151_xxaa
+  - name: stm32
+    kind: stlink
+    backend: stm32cubeprogrammer
+    serial_number: 066DFF555654725187123456
+    target_device: stm32l476rg
+  - name: esp32
+    kind: serial
+    backend: esptool
+    port: /dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit-if00
+    target_device: esp32s3
+    baud_rate: 921600
+  - name: nxp
+    kind: serial
+    backend: blhost
+    port: /dev/serial/by-id/usb-NXP_LPC55S69-if00
+    baud_rate: 115200
+    target_device: lpc55s69
+  - name: openocd_dap
+    kind: cmsis-dap
+    backend: openocd
+    serial_number: E6616407E3646B29
+    target_config: target/stm32f4x.cfg
+  - name: openocd_jlink
+    kind: jlink
+    backend: openocd                 # explicit: kind jlink alone would select nrfutil
+    serial_number: 801001234
+    target_config: target/stm32l4x.cfg
+    speed_khz: 2000
+
+lanes:
+  - name: nordic
+    programmer: nordic
+  - name: stm32
+    programmer: stm32
+  - name: esp32
+    programmer: esp32
+  - name: nxp
+    programmer: nxp
+  - name: openocd_dap
+    programmer: openocd_dap
+  - name: openocd_jlink
+    programmer: openocd_jlink
+
+plans:
+  - lane: nordic
+    stages:
+      - name: Nordic flash release
+        kind: firmware_flash
+        firmware_id: replace-with-nordic-firmware-id
+        path: zephyr/zephyr.hex
+        erase_mode: touched_ranges
+        protected_regions:
+          - { name: uicr, address: 0x00FF8000, size: 0x1000 }
+      - name: Nordic reset
+        kind: mcu_reset
+
+  - lane: stm32
+    stages:
+      - name: STM32 read UID
+        kind: hardware_id
+        hardware_id_address: 0x1FFF7590
+        hardware_id_words: 3
+      - name: STM32 flash application
+        kind: firmware_flash
+        firmware_id: replace-with-stm32-firmware-id
+        path: app.bin
+        load_address: 0x08000000
+        erase_mode: touched_ranges
+        reset_after: true
+
+  - lane: esp32
+    stages:
+      - name: ESP32 read factory MAC
+        kind: hardware_id                # factory MAC via espefuse, no address needed
+      - name: ESP32 burn Infuse ID
+        kind: infuse_efuse_provisioning
+        efuse_burn: true                 # irreversible; burns once, reruns verify the same ID
+        locks: [infuse_api]
+      - name: ESP32 flash merged image
+        kind: firmware_flash
+        firmware_id: replace-with-esp32-firmware-id
+        path: build/merged.hex
+        erase_mode: touched_ranges
+        protected_regions:
+          - { name: nvs, address: 0x9000, size: 0x6000 }
+        reset_after: true
+
+  - lane: nxp
+    stages:
+      - name: NXP erase flash
+        kind: mcu_erase
+        erase_mode: all
+      - name: NXP flash application
+        kind: firmware_flash
+        firmware_id: replace-with-nxp-firmware-id
+        path: app.hex
+      - name: NXP reset
+        kind: mcu_reset
+
+  - lane: openocd_dap
+    stages:
+      - name: CMSIS-DAP flash application (no erase)
+        kind: firmware_flash
+        firmware_id: replace-with-stm32f4-firmware-id
+        path: app.hex
+      - name: CMSIS-DAP reset
+        kind: mcu_reset
+
+  - lane: openocd_jlink
+    stages:
+      - name: OpenOCD J-Link flash application
+        kind: firmware_flash
+        firmware_id: replace-with-stm32l4-firmware-id
+        path: app.hex
+        erase_mode: touched_ranges
+        reset_after: true

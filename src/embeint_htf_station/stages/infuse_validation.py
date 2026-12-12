@@ -12,6 +12,8 @@ from typing import Protocol
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
+from embeint_htf_station.programming.backends.nordic import FOREIGN_TARGET_PREFIXES
+from embeint_htf_station.programming.registry import LEGACY_BACKEND, builtin_capabilities
 from embeint_htf_station.stages.nrfutil import NrfutilError
 
 
@@ -21,6 +23,14 @@ _INFUSE_LINE = re.compile(
 _SUCCESS_LINE = re.compile(r"Complete with (?P<passed>\d+)/(?P<total>\d+) passed")
 _MAX_OUTPUT_LINE_BYTES = 64 * 1024
 _OUTPUT_CHUNK_BYTES = 4096
+
+
+#: Probe kinds that belong to another built-in backend (ST-LINK, serial ROM
+#: loaders, CMSIS-DAP). Unknown kinds without a backend keep the legacy reset.
+_OTHER_BACKEND_KINDS = frozenset(
+    kind for capabilities in builtin_capabilities() if capabilities.backend != LEGACY_BACKEND
+    for kind in capabilities.probe_kinds
+) - {"jlink"}
 
 
 class InfuseValidationError(RuntimeError):
@@ -251,9 +261,9 @@ class JLinkRttClientTransport:
             "-device",
             target,
             "-if",
-            "SWD",
+            ((programmer.transport if programmer else None) or "SWD").upper(),  # as the hardware_id read
             "-speed",
-            "4000",
+            str((programmer.speed_khz if programmer else None) or 4000),
             "-autoconnect",
             "1",
             "-RTTTelnetPort",
@@ -487,7 +497,24 @@ def _nrfutil_reset_command(
     programmers: Mapping[str, ProgrammerSettings],
 ) -> tuple[str, ...]:
     programmer = _resolve_programmer(settings, programmers)
-    command = ["nrfutil", "device", "reset"]
+    executable = "nrfutil"
+    if programmer is not None:
+        # The reset runs nrfutil; never send another backend's probe serial to
+        # it. Programmers without a backend keep the legacy behaviour.
+        backend = (programmer.backend or "").strip().lower()
+        kind = programmer.kind.strip().lower().replace("_", "-")
+        if not backend and kind in _OTHER_BACKEND_KINDS:
+            backend = f"for kind {programmer.kind}"
+        target = (programmer.target_device or "").strip().lower()
+        if not backend and target.startswith(FOREIGN_TARGET_PREFIXES):
+            backend = f"for target_device {programmer.target_device}"
+        if backend and backend != LEGACY_BACKEND:
+            raise InfuseValidationError(
+                f"reset_before_capture resets with nrfutil, but programmer {programmer.name} uses backend "
+                f"{backend}; set reset_before_capture: false and reset with an mcu_reset stage instead",
+            )
+        executable = programmer.executable or executable
+    command = [executable, "device", "reset"]
     if programmer is not None and programmer.serial_number is not None:
         command.extend(("--serial-number", str(programmer.serial_number)))
     return tuple(command)

@@ -19,6 +19,31 @@ class UicrWriteSettings(BaseModel):
     byte_order: str = "little"
 
 
+class ProtectedRegionSettings(BaseModel):
+    """Address range a programming stage must neither write nor erase."""
+
+    model_config = {"extra": "forbid"}
+    name: str = ""
+    address: int
+    size: int = Field(gt=0)
+
+    @field_validator("address", "size", mode="before")
+    @classmethod
+    def parse_number(cls, value: Any) -> int:
+        if isinstance(value, bool):
+            raise ValueError("must be an integer")
+        if isinstance(value, str):
+            return int(value.strip(), 0)
+        return value
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("address must not be negative")
+        return value
+
+
 class StageDependencySettings(BaseModel):
     lane: str
     stage: str
@@ -52,6 +77,15 @@ class StageSettings(BaseModel):
     chip_erase_mode: Literal[
         "ERASE_ALL", "ERASE_CTRL_AP", "ERASE_NONE", "ERASE_RANGES_TOUCHED_BY_FIRMWARE",
     ] = "ERASE_NONE"
+    # Generic programming settings. erase_mode None defers to chip_erase_mode
+    # for compatibility; both default to no erase.
+    erase_mode: Literal["none", "touched_ranges", "all"] | None = None
+    verify: bool = True
+    reset_after: bool = False
+    load_address: int | None = None
+    protected_regions: tuple[ProtectedRegionSettings, ...] = ()
+    #: Explicit consent for irreversible eFuse burning (infuse_efuse_provisioning).
+    efuse_burn: bool = False
     number_of_tests: int | None = None
     test_timeout_seconds: float = 60.0
     tests: tuple[str, ...] = ()
@@ -80,6 +114,18 @@ class StageSettings(BaseModel):
             raise ValueError("stage name must contain 1 to 128 characters")
         return value
 
+    @field_validator("load_address", mode="before")
+    @classmethod
+    def parse_load_address(cls, value: Any) -> int | None:
+        if value is None or value == "":
+            return None
+        if isinstance(value, bool):
+            raise ValueError("load_address must be an integer")
+        parsed = int(value.strip(), 0) if isinstance(value, str) else value
+        if parsed < 0:
+            raise ValueError("load_address must not be negative")
+        return parsed
+
     @field_validator("capture", mode="before")
     @classmethod
     def validate_capture(cls, value: Any) -> dict[str, str]:
@@ -99,12 +145,27 @@ class StageSettings(BaseModel):
 
 class ProgrammerSettings(BaseModel):
     name: str
+    #: Probe or link type, e.g. jlink, stlink, serial, usb, simulated.
     kind: str
     serial_number: str | int | None = None
     target_device: str | None = None
     board: str | None = None
     rtt_channel: int = 0
     rtt_telnet_port: int = 19021
+    #: Programming backend, e.g. nrfutil, stm32cubeprogrammer, esptool, blhost.
+    #: Omitted for kind=jlink means nrfutil for compatibility.
+    backend: str | None = None
+    transport: str | None = None
+    port: str | None = None
+    baud_rate: int | None = Field(default=None, gt=0)
+    usb_id: str | None = None
+    speed_khz: int | None = Field(default=None, gt=0)
+    connect_under_reset: bool = False
+    executable: str | None = None
+    timeout_seconds: float = Field(default=600.0, gt=0, le=3600)
+    flash_sector_size: int | None = Field(default=None, gt=0)
+    #: OpenOCD target configuration script, e.g. target/stm32f4x.cfg.
+    target_config: str | None = None
 
 
 class LaneSettings(BaseModel):
@@ -429,9 +490,53 @@ def parse_programmer_settings(data: dict[str, Any]) -> tuple[ProgrammerSettings,
             board=_optional_str(raw_programmer.get("board")),
             rtt_channel=int(raw_programmer.get("rtt_channel", raw_programmer.get("rttChannel", 0))),
             rtt_telnet_port=int(raw_programmer.get("rtt_telnet_port", raw_programmer.get("rttTelnetPort", 19021))),
+            **_programming_fields(raw_programmer, f"Config programmer {index}"),
         ))
 
     return tuple(programmers)
+
+
+_PROGRAMMER_FIELDS = {
+    "backend": ("backend",),
+    "transport": ("transport",),
+    "port": ("port",),
+    "baud_rate": ("baud_rate", "baudRate"),
+    "usb_id": ("usb_id", "usbId"),
+    "speed_khz": ("speed_khz", "speedKhz"),
+    "connect_under_reset": ("connect_under_reset", "connectUnderReset"),
+    "executable": ("executable",),
+    "timeout_seconds": ("timeout_seconds", "timeoutSeconds"),
+    "flash_sector_size": ("flash_sector_size", "flashSectorSize"),
+    "target_config": ("target_config", "targetConfig"),
+}
+
+
+def _programming_fields(raw: dict[str, Any], label: str) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for field_name, keys in _PROGRAMMER_FIELDS.items():
+        present = [key for key in keys if key in raw and raw[key] is not None and raw[key] != ""]
+        if len(present) > 1 and raw[present[0]] != raw[present[1]]:
+            raise ConfigError(f"{label} sets both {present[0]} and {present[1]}")
+        if present:
+            key = present[0]
+            value = raw[key]
+            if field_name == "flash_sector_size" and isinstance(value, str):
+                try:
+                    value = int(value, 0)
+                except ValueError:
+                    raise ConfigError(f"{label}: {key} must be an integer or 0x-prefixed hex value") from None
+            if field_name in {"backend", "transport"}:
+                if not isinstance(value, str):
+                    raise ConfigError(f"{label}: {key} must be a string")
+                value = value.strip().lower()
+            values[field_name] = value
+    try:
+        ProgrammerSettings(name="check", kind="check", **values)
+    except ValidationError as exc:
+        details = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                            for error in exc.errors(include_input=False, include_url=False))
+        raise ConfigError(f"{label}: {details}") from None
+    return values
 
 
 def _parse_stage_settings_item(raw_stage: dict[str, Any], label: str, default_programmer: str | None) -> StageSettings:
@@ -468,6 +573,12 @@ def _parse_stage_settings_item_unchecked(
         firmware_version=str(raw_stage.get("firmware_version", raw_stage.get("firmwareVersion", "latest"))),
         path=_optional_str(raw_stage.get("path")),
         chip_erase_mode=raw_stage.get("chip_erase_mode", raw_stage.get("chipEraseMode", "ERASE_NONE")),
+        erase_mode=_optional_str(raw_stage.get("erase_mode", raw_stage.get("eraseMode"))),
+        verify=_bool(raw_stage.get("verify", True), "verify"),
+        reset_after=_bool(raw_stage.get("reset_after", raw_stage.get("resetAfter", False)), "reset_after"),
+        load_address=raw_stage.get("load_address", raw_stage.get("loadAddress")),
+        protected_regions=_protected_regions(raw_stage.get("protected_regions", raw_stage.get("protectedRegions"))),
+        efuse_burn=_bool(raw_stage.get("efuse_burn", raw_stage.get("efuseBurn", False)), "efuse_burn"),
         number_of_tests=_optional_int(raw_stage.get("number_of_tests", raw_stage.get("numberOfTests"))),
         test_timeout_seconds=float(
             raw_stage.get("test_timeout_seconds", raw_stage.get("testTimeoutSeconds", 60)),
@@ -518,6 +629,30 @@ def _dependency_tuple(value: Any) -> tuple[StageDependencySettings, ...]:
         if dependencies[-1].outcome not in {"passed", "failed", "aborted", "error"}:
             raise ConfigError(f"Config stage dependency {index} has an invalid outcome")
     return tuple(dependencies)
+
+
+def _bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    raise ConfigError(f"Config stage field '{name}' must be true or false")
+
+
+def _protected_regions(value: Any) -> tuple[ProtectedRegionSettings, ...]:
+    if value is None or value == "":
+        return ()
+    if not isinstance(value, list):
+        raise ConfigError("Config stage field 'protected_regions' must be a list")
+    regions: list[ProtectedRegionSettings] = []
+    for index, raw in enumerate(value, start=1):
+        if not isinstance(raw, dict):
+            raise ConfigError(f"Config protected region {index} must be a mapping")
+        try:
+            regions.append(ProtectedRegionSettings.model_validate(raw))
+        except ValidationError as exc:
+            details = "; ".join(f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+                                for error in exc.errors(include_input=False, include_url=False))
+            raise ConfigError(f"protected_regions[{index}]: {details}") from None
+    return tuple(regions)
 
 
 def _lock_tuple(value: Any) -> tuple[str, ...]:

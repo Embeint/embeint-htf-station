@@ -123,7 +123,8 @@ class StageRunner:
         run_stages = tuple(stages)
         reservation_workflow = any(
             stage.kind in {"reserve_variables", "allocate_variables", "commit_variables"}
-            or (stage.kind == "infuse_provisioning" and stage.provisioning_source == "id_pool")
+            or (stage.kind in {"infuse_provisioning", "infuse_efuse_provisioning"}
+                and stage.provisioning_source == "id_pool")
             for stage in run_stages
         )
         check_dependencies = batch_results is not None or reservation_workflow
