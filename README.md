@@ -458,11 +458,14 @@ station never write-protects or read-protects the block.
   programmer, still uses nrfutil. A `kind: jlink` programmer whose
   `target_device` names an STM32, ESP32, LPC/MCX or i.MX RT part is now rejected
   instead of running nrfutil against it. Set `backend` explicitly.
-- **Intentional behaviour change:** programming defaults to no erase for every
-  backend and stage, including `infuse_provisioning`. Earlier versions inherited
-  nrfutil's implicit `ERASE_ALL`. Stations that relied on it must set
-  `erase_mode: all` (or `chip_erase_mode: ERASE_ALL`) explicitly. There is no
-  compatibility switch that restores an implicit erase.
+- Erase default: #30 made Nordic stages and `infuse_provisioning` pass
+  `ERASE_NONE` explicitly instead of inheriting nrfutil's implicit `ERASE_ALL`;
+  existing Nordic configurations see no further erase change here. Every new
+  backend and stage follows the same rule: no erase unless `erase_mode` (or a
+  Nordic `chip_erase_mode`) requests one. Stations upgrading from before #30
+  that relied on the implicit full erase must set `erase_mode: all` (or
+  `chip_erase_mode: ERASE_ALL`) explicitly; there is no switch that restores an
+  implicit erase.
 - `infuse_validation_rtt` with `reset_before_capture` still resets with nrfutil
   (the programmer's `executable` when set). It now rejects a programmer whose
   `backend` names another tool instead of passing that probe's serial number to

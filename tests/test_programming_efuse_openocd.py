@@ -1267,3 +1267,61 @@ async def test_openocd_without_reset_after_leaves_the_new_image_halted() -> None
     await OpenOcdBackend(OPENOCD, runner).program(ProgramRequest(Path("/fw/app.hex"), verify=False), Logger())
     tcl = runner.commands[0][len(PREFIX):]
     assert "resume" not in tcl and "reset run" not in tcl and tcl[-1] == "shutdown"
+
+
+# -- fifteenth review round --------------------------------------------------
+
+@pytest.mark.skipif(shutil.which("tclsh") is None, reason="tclsh not installed")
+@pytest.mark.parametrize(("state", "resumed"), [("running", True), ("halted", False)])
+def test_openocd_read_resumes_only_a_running_core(tmp_path: Path, state: str, resumed: bool) -> None:
+    command = OpenOcdBackend(OPENOCD, FakeRunner()).command(
+        "set htf_state [[target current] curstate]", "halt", "dump_image {/tmp/x.bin} 0x0 4",
+        "if {$htf_state eq {running}} {resume}",
+    )
+    tcl = [command[i + 1] for i, item in enumerate(command) if item == "-c"]
+    steps = tcl[tcl.index("init") + 1:-1]  # after init, before shutdown
+    script = (
+        f"proc target {{args}} {{ return cpu }}\nproc cpu {{args}} {{ return {state} }}\n"
+        "proc halt {} { puts halt }\nproc dump_image {args} { puts dump }\nproc resume {} { puts resume }\n"
+        + "\n".join(steps)
+    )
+    result = subprocess.run(["tclsh"], input=script, capture_output=True, text=True, check=True, timeout=10)
+    assert result.stdout.split() == (["halt", "dump", "resume"] if resumed else ["halt", "dump"])
+
+
+async def test_openocd_read_memory_uses_the_state_preserving_script(tmp_path: Path) -> None:
+    def respond(command: tuple[str, ...]):
+        dump = next((item for item in command if item.startswith("dump_image")), None)
+        if dump:
+            Path(dump.split("{")[1].split("}")[0]).write_bytes(b"\x01\x02\x03\x04")
+        return None
+
+    runner = FakeRunner(respond=respond)
+    assert await OpenOcdBackend(OPENOCD, runner).read_memory(0x1000, 4, Logger()) == b"\x01\x02\x03\x04"
+    assert "if {$htf_state eq {running}} {resume}" in runner.commands[0]
+    assert "resume" not in runner.commands[0]
+
+
+async def test_failed_factory_mac_read_still_restarts_the_chip() -> None:
+    from embeint_htf_station.programming.backends.espressif import EsptoolBackend
+
+    chip = EfuseChip(mac_status="(CRC 0x00 has an error)")
+    runner = FakeRunner(respond=chip)
+    with pytest.raises(ProgrammingError, match="valid factory MAC"):
+        await EsptoolBackend(ESP_S3, runner).read_identity(Logger())
+    assert chip.resets == 1
+
+
+async def test_blhost_non_list_property_response_is_a_programming_error() -> None:
+    from embeint_htf_station.programming.backends.nxp import BlhostBackend
+    from tests.programming_fakes import blhost_json
+
+    programmer = ProgrammerSettings(name="nxp", kind="serial", backend="blhost", port="/dev/ttyACM0",
+                                    target_device="lpc55s69")
+
+    def respond(command: tuple[str, ...]):
+        output = blhost_json(command[4])
+        return CommandOutput(output.stdout.replace('"response": []', '"response": {"value": 512}'))
+
+    with pytest.raises(ProgrammingError, match="valid flash sector size"):
+        await BlhostBackend(programmer, FakeRunner(respond=respond)).sector_size(Logger())

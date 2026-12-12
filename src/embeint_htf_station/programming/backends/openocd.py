@@ -170,6 +170,12 @@ class OpenOcdBackend(CliBackend):
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:
         def command(path: Path) -> Sequence[str]:
-            return self.command("halt", f"dump_image {_tcl_path(path)} 0x{address:08X} {length}", "resume")
+            # Resume only a core that was running: one left halted after flashing
+            # or erasing must stay halted (see the module docstring).
+            return self.command(
+                "set htf_state [[target current] curstate]", "halt",
+                f"dump_image {_tcl_path(path)} 0x{address:08X} {length}",
+                "if {$htf_state eq {running}} {resume}",
+            )
 
         return await self._read_to_file(command, address, length, logger)

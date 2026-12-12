@@ -76,10 +76,8 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         # bootloader, so restart it into its firmware whatever the outcome.
         try:
             await self._provision_chip(logger, context, backend, efuse, programmer)
-        except Exception:
-            await _restart(backend, logger)
-            raise
-        await _restart(backend, logger)
+        finally:
+            await backend.restart_after_espefuse(logger)
 
     async def _provision_chip(
         self, logger: StageLogger, context: StageContext, backend: EsptoolBackend, efuse: EspEfuse,
@@ -175,13 +173,6 @@ def _normalize(value: object) -> str:
     text = str(value).strip().lower()
     text = text[2:] if text.startswith("0x") else text
     return text.replace(":", "").replace("-", "")
-
-
-async def _restart(backend: EsptoolBackend, logger: StageLogger) -> None:
-    try:
-        await backend.reset(logger)
-    except (ProgrammingError, OSError) as exc:
-        await logger.log("warning", f"could not restart the chip into its firmware: {exc}")
 
 
 def _parse_infuse_id(value: str) -> int:

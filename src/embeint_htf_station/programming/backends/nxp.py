@@ -110,8 +110,8 @@ class BlhostBackend(CliBackend):
         if self.programmer is not None and self.programmer.flash_sector_size:
             return self.programmer.flash_sector_size
         response = await self._command(("get-property", str(FLASH_SECTOR_SIZE_TAG), "0"), logger)
-        values = response.get("response") or []
-        if not values or not isinstance(values[0], int) or values[0] <= 0 or values[0] & (values[0] - 1):
+        values = response.get("response")
+        if not isinstance(values, list) or not values or not isinstance(values[0], int) or values[0] <= 0 or values[0] & (values[0] - 1):
             raise ProgrammingError("blhost did not report a valid flash sector size")
         return values[0]
 
