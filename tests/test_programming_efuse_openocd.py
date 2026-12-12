@@ -916,3 +916,82 @@ def test_explicit_zero_hardware_id_address_is_not_replaced_by_table() -> None:
     programmer = ProgrammerSettings(name="j", kind="jlink", target_device="nrf54l15_xxca")
     target = _target_for(programmer, StageSettings(name="uid", kind="hardware_id", hardware_id_address="0x0"))
     assert target.address == 0
+
+
+def test_align_pads_to_whole_units_without_duplicating_shared_pages() -> None:
+    from embeint_htf_station.programming.image import Segment, align
+
+    pages = align((Segment(0x10, b"\x01"), Segment(0x20, b"\x02"), Segment(0x205, b"\x03")), 0x200)
+    assert [(page.address, len(page.data)) for page in pages] == [(0x0, 0x200), (0x200, 0x200)]
+    assert pages[0].data[0x10] == 1 and pages[0].data[0x20] == 2 and pages[1].data[5] == 3
+    assert pages[0].data.count(0xFF) == 0x200 - 2
+
+
+# -- seventh review round ----------------------------------------------------
+
+def test_openocd_paths_use_forward_slashes() -> None:
+    from pathlib import PureWindowsPath
+
+    from embeint_htf_station.programming.backends.openocd import _tcl_path
+
+    assert _tcl_path(PureWindowsPath(r"C:\htf\cache\app.hex")) == "{C:/htf/cache/app.hex}"  # type: ignore[arg-type]
+    with pytest.raises(ProgrammingError, match="cannot be passed to OpenOCD"):
+        _tcl_path(Path("/tmp/odd\\name.hex"))
+
+
+async def test_declared_but_unimplemented_reset_never_reports_success() -> None:
+    from embeint_htf_station.programming.backends.base import CliBackend
+    from embeint_htf_station.programming.interface import Capabilities, Operation
+
+    class Partial(CliBackend):
+        name = "partial"
+        capabilities = Capabilities(backend="partial", vendor="x", tool="x", probe_kinds=frozenset({"jlink"}),
+                                    operations=frozenset({Operation.RESET, Operation.RECOVER}),
+                                    program_erase_modes=frozenset(), standalone_erase_modes=frozenset(),
+                                    image_suffixes=frozenset(), families=())
+        default_executable = "true"
+
+    backend = Partial(ProgrammerSettings(name="p", kind="jlink"), FakeRunner())
+    with pytest.raises(UnsupportedOperationError, match="declares reset but does not implement it"):
+        await backend.reset(Logger())
+    with pytest.raises(UnsupportedOperationError, match="declares recover but does not implement it"):
+        await backend.recover(Logger())
+
+
+async def test_runner_internal_timeout_is_not_reported_as_the_deadline() -> None:
+    from embeint_htf_station.programming.runner import run_with_timeout
+
+    async def runner(_args, _logger):
+        raise TimeoutError("probe handshake timed out")
+
+    with pytest.raises(TimeoutError, match="probe handshake"):
+        await run_with_timeout(runner, ("tool",), Logger(), 600)
+
+
+async def test_helpers_left_after_a_normal_exit_are_stopped(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    from embeint_htf_station.programming.runner import run_command
+
+    marker = tmp_path / "helper.pid"
+    # the helper detaches its stdio, so the launcher's pipes close and it exits normally
+    script = (
+        "import subprocess, sys\n"
+        "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(marker)!r}, 'w').write(str(helper.pid))\n"
+    )
+    logger = Logger()
+    await run_command((sys.executable, "-c", script), logger)
+    helper = int(marker.read_text())
+    for _ in range(100):
+        try:
+            os.kill(helper, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        os.kill(helper, 9)
+        pytest.fail("helper process survived")
+    assert any("left helper processes running" in text for _level, text in logger.entries)

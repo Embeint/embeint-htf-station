@@ -73,6 +73,10 @@ async def run_command(args: Sequence[str], logger: StageLogger) -> CommandOutput
         # tool running and holding the probe.
         await terminate_process(process)
         raise
+    if _HAS_GROUPS and _group_alive(process):
+        # The tool exited but left helpers in its group (they may hold the probe).
+        await logger.log("warning", f"{os.path.basename(args[0])} left helper processes running; stopping them")
+        await terminate_process(process)
     if exit_code != 0:
         raise CommandFailedError(os.path.basename(args[0]), exit_code)
     return CommandOutput("\n".join(captured))
@@ -140,10 +144,13 @@ async def run_with_timeout(
     timeout_seconds: float | None,
 ) -> CommandOutput:
     """Run one tool invocation. Timeout cancels the runner, which stops the process."""
+    deadline = asyncio.timeout(timeout_seconds)
     try:
-        async with asyncio.timeout(timeout_seconds):
+        async with deadline:
             result = await runner(tuple(args), logger)
     except TimeoutError:
+        if not deadline.expired():
+            raise  # the runner's own timeout, not this tool's deadline
         raise ProgrammingTimeoutError(
             f"{os.path.basename(args[0])} did not finish within {timeout_seconds:g} seconds",
         ) from None

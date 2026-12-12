@@ -282,6 +282,21 @@ def coalesce(segments: tuple[Segment, ...], unit: int, fill: int = 0xFF) -> tupl
     return tuple(merged)
 
 
+def align(segments: tuple[Segment, ...], unit: int, fill: int = 0xFF) -> tuple[Segment, ...]:
+    """Pad every segment out to whole ``unit`` blocks, then merge blocks they share.
+
+    For flash that programs whole pages once per erase: every page written is
+    blank beforehand, so the fill equals what the page already holds.
+    """
+    padded: list[Segment] = []
+    for segment in coalesce(segments, unit, fill):  # after this, no two segments share a unit
+        start = segment.address - segment.address % unit
+        end = -(-(segment.address + len(segment.data)) // unit) * unit
+        data = bytes([fill]) * (segment.address - start) + segment.data
+        padded.append(Segment(start, data + bytes([fill]) * (end - start - len(data))))
+    return tuple(padded)
+
+
 def write_segment_files(segments: tuple[Segment, ...], directory: Path) -> tuple[ImageFile, ...]:
     files: list[ImageFile] = []
     for segment in segments:

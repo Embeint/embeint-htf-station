@@ -131,7 +131,7 @@ class EsptoolBackend(CliBackend):
         await self._run((*self.base_args("no-reset"), "erase-flash"), logger)
 
     async def reset(self, logger: StageLogger) -> None:
-        await super().reset(logger)
+        self._require(Operation.RESET)
         # esptool has no standalone reset command; a read-only command with
         # --after hard-reset restarts the chip into its normal boot sequence.
         await self._run((*self.base_args("hard-reset"), "read-mac"), logger)

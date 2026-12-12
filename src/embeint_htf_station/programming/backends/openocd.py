@@ -72,7 +72,9 @@ CAPABILITIES = Capabilities(
 
 
 def _tcl_path(path: Path) -> str:
-    text = str(path)
+    # Forward slashes work for OpenOCD on every platform (and turn Windows
+    # separators into something a braced Tcl word can hold).
+    text = path.as_posix()
     if any(char in text for char in "{}\\\n\r"):
         raise ProgrammingError(f"path {text!r} cannot be passed to OpenOCD safely")
     return "{" + text + "}"
@@ -152,7 +154,7 @@ class OpenOcdBackend(CliBackend):
         await self._run(self.command("reset init", _ERASE_ALL_BANKS), logger)
 
     async def reset(self, logger: StageLogger) -> None:
-        await super().reset(logger)
+        self._require(Operation.RESET)
         await self._run(self.command("reset run"), logger)
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:

@@ -319,7 +319,8 @@ def _blhost_responder(sector_size: int = 0x200):
     return respond
 
 
-PAGE = bytes(range(16)) + b"\xff" * (0x100 - 16) + b"\xde\xad\xbe\xef"  # app_hex as one 512-byte-page write
+# app_hex as one whole 512-byte LPC55 page: both segments, gap and tail padded with erased 0xFF
+PAGE = (bytes(range(16)) + b"\xff" * (0x100 - 16) + b"\xde\xad\xbe\xef").ljust(0x200, b"\xff")
 
 
 async def test_blhost_no_erase_writes_segments_and_verifies_by_readback(app_hex: Path) -> None:
@@ -341,11 +342,17 @@ async def test_blhost_no_erase_writes_segments_and_verifies_by_readback(app_hex:
 
 
 async def test_blhost_keeps_segments_in_different_pages_separate(tmp_path: Path) -> None:
-    image = write_hex(tmp_path / "two-pages.hex", [data_record(0x0000, b"\x01" * 4), data_record(0x0400, b"\x02" * 4)])
-    runner = FakeRunner(respond=_blhost_responder(), memory={0x0: b"\x01" * 4, 0x400: b"\x02" * 4})
+    # an unaligned segment is padded out to its whole page; pages in different places stay separate
+    image = write_hex(tmp_path / "two-pages.hex", [data_record(0x0010, b"\x01" * 4), data_record(0x0400, b"\x02" * 4)])
+    first = (b"\xff" * 0x10 + b"\x01" * 4).ljust(0x200, b"\xff")
+    second = (b"\x02" * 4).ljust(0x200, b"\xff")
+    runner = FakeRunner(respond=_blhost_responder(), memory={0x0: first, 0x400: second})
     await BlhostBackend(NXP_UART, runner).program(ProgramRequest(image), Logger())
-    assert [command[4:6] for command in runner.commands if command[4] == "write-memory"] == [
-        ("write-memory", "0x00000000"), ("write-memory", "0x00000400")]
+    assert [command[4:7] for command in runner.commands if command[4] == "write-memory"][0][:2] == (
+        "write-memory", "0x00000000")
+    assert [command[5] for command in runner.commands if command[4] == "write-memory"] == ["0x00000000", "0x00000400"]
+    mcx = BlhostBackend(NXP_USB, FakeRunner())
+    assert (BlhostBackend(NXP_UART, FakeRunner()).page_size, mcx.page_size) == (512, 128)
 
 
 async def test_blhost_touched_ranges_queries_sector_size_and_erases_aligned_regions(app_hex: Path) -> None:

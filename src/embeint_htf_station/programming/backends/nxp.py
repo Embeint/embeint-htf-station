@@ -37,9 +37,10 @@ from embeint_htf_station.stages.base import StageLogger
 
 SUPPORTED_FAMILY_PREFIXES = ("lpc55s0", "lpc55s1", "lpc55s2", "lpc55s6", "mcxn94", "mcxn54")
 FLASH_SECTOR_SIZE_TAG = 5
-#: LPC55Sxx flash programs whole 512-byte pages (ECC), once per erase. Segments
-#: sharing a page are written as one, with the gap filled with erased 0xFF.
-FLASH_PAGE_SIZE = 512
+#: Flash program unit per family: LPC55Sxx programs 512-byte pages, MCX N
+#: 128-byte pages, each once per erase (ECC). Writes are padded to whole pages
+#: with erased 0xFF and segments sharing a page become one write. Bench-check.
+FLASH_PAGE_SIZES = {"lpc55s": 512, "mcxn": 128}
 
 CAPABILITIES = Capabilities(
     backend="blhost",
@@ -66,6 +67,11 @@ class BlhostBackend(CliBackend):
     capabilities = CAPABILITIES
     requires_segments = True
     default_executable = "blhost"
+
+    @property
+    def page_size(self) -> int:
+        target = (self.programmer.target_device or "").strip().lower() if self.programmer else ""
+        return next(size for prefix, size in FLASH_PAGE_SIZES.items() if target.startswith(prefix))
 
     def validate_settings(self) -> None:
         if self.programmer is None:
@@ -108,8 +114,8 @@ class BlhostBackend(CliBackend):
         # every other field (including vendor_erase_mode) goes through the base checks.
         parsed = await self._prepare(replace(request, protected_regions=(), recorded_regions=()), logger)
         assert parsed is not None
-        segments = images.coalesce(parsed, FLASH_PAGE_SIZE)
-        regions = [segment.region for segment in segments]  # includes 0xFF gap fill
+        segments = images.align(parsed, self.page_size)
+        regions = [segment.region for segment in segments]  # includes the 0xFF page padding
         granularity = None
         if request.erase is EraseMode.TOUCHED_RANGES:
             granularity = await self.sector_size(logger)  # read-only query
@@ -135,7 +141,7 @@ class BlhostBackend(CliBackend):
         await self._command(("flash-erase-all",), logger)
 
     async def reset(self, logger: StageLogger) -> None:
-        await super().reset(logger)
+        self._require(Operation.RESET)
         await self._command(("reset",), logger)
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:

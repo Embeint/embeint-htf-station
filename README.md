@@ -297,9 +297,11 @@ runs, the stage rejects:
 - `erase_mode: all` or `ERASE_CTRL_AP`
 - a `touched_ranges` erase whose sector-rounded ranges overlap a protected range
 
-Image segments that share an esptool 4 KiB sector or a blhost 512-byte flash
-page are written as one file, with the gap filled with erased `0xFF`; the
-protection check covers that fill. esptool uses 4 KiB sectors. blhost queries the sector size (`get-property 5`)
+Image segments that share an esptool 4 KiB sector are written as one file,
+with the gap filled with erased `0xFF`. blhost writes whole flash pages (512
+bytes on LPC55Sxx, 128 bytes on MCX N; bench-check), padded with `0xFF`,
+because those parts program each page once per erase. The protection check
+covers the fill and padding. esptool uses 4 KiB sectors. blhost queries the sector size (`get-property 5`)
 unless `flash_sector_size` is set. nrfutil, STM32CubeProgrammer and OpenOCD
 choose erase pages themselves. Unless the programmer sets `flash_sector_size`,
 the check assumes a conservative 256 KiB erase unit, which is at least the

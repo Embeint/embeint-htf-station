@@ -119,11 +119,11 @@ class Stm32CubeProgrammerBackend(CliBackend):
         await self._run((*self.connect_args(), "-e", "all"), logger)
 
     async def recover(self, logger: StageLogger) -> None:
-        await super().recover(logger)
+        self._require(Operation.RECOVER)
         await self._run((*self.connect_args(), "-rdu"), logger)
 
     async def reset(self, logger: StageLogger) -> None:
-        await super().reset(logger)
+        self._require(Operation.RESET)
         await self._run((*self.connect_args(), "-rst"), logger)
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:

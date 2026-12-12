@@ -162,11 +162,18 @@ class CliBackend:
     async def erase(self, mode: EraseMode, logger: StageLogger) -> None:
         raise UnsupportedOperationError(f"backend {self.name} does not support erase")
 
+    # Subclasses that support an operation override the method and call
+    # _require() first; the defaults never report success without acting.
+    def _require(self, operation: Operation) -> None:
+        require_operation(self.capabilities, operation)
+
     async def recover(self, logger: StageLogger) -> None:
-        require_operation(self.capabilities, Operation.RECOVER)
+        self._require(Operation.RECOVER)
+        raise UnsupportedOperationError(f"backend {self.name} declares recover but does not implement it")
 
     async def reset(self, logger: StageLogger) -> None:
-        require_operation(self.capabilities, Operation.RESET)
+        self._require(Operation.RESET)
+        raise UnsupportedOperationError(f"backend {self.name} declares reset but does not implement it")
 
     async def read_memory(self, address: int, length: int, logger: StageLogger) -> bytes:
         require_operation(self.capabilities, Operation.READ_MEMORY)
