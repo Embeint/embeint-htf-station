@@ -9,7 +9,9 @@ hardware ID (Infuse API or ID pool), then:
 * blank                    -> burn once, read back and verify
 
 Flashing firmware cannot reach eFuse, so later release images can never replace
-the ID. Burning requires ``efuse_burn: true`` on the stage.
+the ID. Burning requires ``efuse_burn: true`` on the stage, and the stage refuses
+to run once any earlier stage in the run has failed: an irreversible burn must
+not follow a failed test.
 
 Reruns: the Infuse API returns the same ID for the same hardware ID, and the
 ID pool returns the row already claimed for the same DUT ID, so a rerun on a
@@ -61,6 +63,8 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
             raise InfuseProvisioningError(
                 "infuse_efuse_provisioning burns eFuse permanently; set efuse_burn: true to allow it",
             )
+        if not context.prerequisites_passed:
+            raise InfuseProvisioningError("an earlier stage failed; refusing to burn eFuse on this board")
         efuse = EspEfuse(backend)
         await logger.log("info", backend.describe())
         await logger.log("info", f"Infuse ID location: {efuse.layout.block} offset {efuse.layout.offset}, 8 bytes LE")

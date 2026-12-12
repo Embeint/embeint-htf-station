@@ -117,7 +117,9 @@ class EsptoolBackend(CliBackend):
             if images.suffix(request.image) in images.BIN_SUFFIXES:
                 files: tuple[ImageFile, ...] = (ImageFile(request.image, request.load_address),)
             else:
-                files = images.write_segment_files(segments, Path(directory))
+                # esptool rejects files whose 4 KiB sectors overlap, so segments
+                # sharing a sector become one file (gap filled with erased 0xFF).
+                files = images.write_segment_files(images.coalesce(segments, SECTOR_SIZE), Path(directory))
             await self._run(
                 self.write_command(files, request.erase, "no-reset" if request.verify else final_after), logger,
             )

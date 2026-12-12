@@ -239,7 +239,13 @@ async def test_esptool_rejects_no_erase_before_running_any_command(app_hex: Path
 
 
 async def test_esptool_touched_range_programs_segments_and_verifies(app_hex: Path) -> None:
-    runner = FakeRunner()
+    written: dict[str, bytes] = {}
+
+    def capture(command: tuple[str, ...]) -> None:
+        if "write-flash" in command:
+            written[command[-2]] = Path(command[-1]).read_bytes()
+
+    runner = FakeRunner(respond=capture)
     await EsptoolBackend(ESP.model_copy(update={"baud_rate": 921600}), runner).program(
         ProgramRequest(app_hex, EraseMode.TOUCHED_RANGES, reset_after=True), Logger(),
     )
@@ -250,9 +256,12 @@ async def test_esptool_touched_range_programs_segments_and_verifies(app_hex: Pat
         "--after", "no-reset", "write-flash", "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep",
     )
     assert "--erase-all" not in write
-    assert write[-4] == "0x10000" and write[-2] == "0x10100"
+    # Both segments sit in the 4 KiB sector at 0x10000; esptool rejects two files
+    # in one sector, so they are merged with the gap filled with erased 0xFF.
+    assert write[-2] == "0x10000" and write[-3] == "keep"
+    assert written == {"0x10000": bytes(range(16)) + b"\xff" * (0x100 - 16) + b"\xde\xad\xbe\xef"}
     assert verify[len(base):len(base) + 3] == ("--after", "hard-reset", "verify-flash")
-    assert verify[-4:] == write[-4:]
+    assert verify[-2:] == write[-2:]
 
 
 async def test_esptool_binary_and_erase_all(tmp_path: Path) -> None:

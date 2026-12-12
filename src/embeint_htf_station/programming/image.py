@@ -247,6 +247,26 @@ def parse_hex_zip(path: Path) -> tuple[Segment, ...]:
     return _segments(memory)
 
 
+def coalesce(segments: tuple[Segment, ...], unit: int, fill: int = 0xFF) -> tuple[Segment, ...]:
+    """Merge segments that share an erase unit, filling gaps with ``fill``.
+
+    Tools that erase each written unit (esptool) reject, or would re-erase,
+    two files touching the same unit. The gap is written with the erased value,
+    which the unit holds after its erase anyway.
+    """
+    merged: list[Segment] = []
+    for segment in sorted(segments, key=lambda item: item.address):
+        if merged:
+            previous = merged[-1]
+            previous_end = previous.address + len(previous.data)
+            if segment.address - segment.address % unit < -(-previous_end // unit) * unit:
+                gap = bytes([fill]) * max(0, segment.address - previous_end)
+                merged[-1] = Segment(previous.address, previous.data + gap + segment.data)
+                continue
+        merged.append(segment)
+    return tuple(merged)
+
+
 def write_segment_files(segments: tuple[Segment, ...], directory: Path) -> tuple[ImageFile, ...]:
     files: list[ImageFile] = []
     for segment in segments:

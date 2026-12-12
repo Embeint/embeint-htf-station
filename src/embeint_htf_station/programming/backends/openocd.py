@@ -7,7 +7,13 @@ explicit commands instead:
 
 * ``erase_mode: none``           -> ``flash write_image <file>`` (no erase)
 * ``erase_mode: touched_ranges`` -> ``flash write_image erase <file>``
-* ``erase_mode: all``            -> ``flash erase_sector <bank> 0 last`` for every bank, then write
+* ``erase_mode: all``            -> ``flash erase_sector <bank> 0 last`` for every main flash bank, then write
+
+"Main flash bank" means a bank named ``*.flash`` (``$_CHIPNAME.flash``,
+``$_CHIPNAME.bank2.flash``), the naming used by OpenOCD's target scripts. Other
+banks such as STM32 ``.otp`` or Nordic ``.uicr`` are never erased; erasing OTP
+fails and UICR is not generic flash. A target script without a ``*.flash`` bank
+makes the erase fail before anything is erased.
 
 ``reset_after: true`` ends with ``reset run``. Otherwise the core, halted by
 ``reset init`` for flashing, is resumed without another reset so the device
@@ -36,7 +42,13 @@ from embeint_htf_station.stages.base import StageLogger
 
 ADAPTER_CONFIGS = {"jlink": "interface/jlink.cfg", "cmsis-dap": "interface/cmsis-dap.cfg"}
 _IMAGE_TYPES = {".hex": "ihex", ".ihex": "ihex", ".bin": "bin", ".elf": "elf", ".s19": "s19", ".srec": "s19"}
-_ERASE_ALL_BANKS = "for {set i 0} {$i < [llength [flash list]]} {incr i} {flash erase_sector $i 0 last}"
+_ERASE_ALL_BANKS = (
+    "set htf_banks {}; set htf_i 0; "
+    "foreach htf_bank [flash list] {"
+    "if {[string match {*.flash} [dict get $htf_bank name]]} {lappend htf_banks $htf_i}; incr htf_i}; "
+    "if {[llength $htf_banks] == 0} {error {no main flash bank (*.flash) in target_config; nothing erased}}; "
+    "foreach htf_i $htf_banks {flash erase_sector $htf_i 0 last}"
+)
 
 CAPABILITIES = Capabilities(
     backend="openocd",
@@ -53,6 +65,7 @@ CAPABILITIES = Capabilities(
     notes=(
         "Never uses OpenOCD's program helper, which always erases.",
         "touched_ranges lets the flash driver erase the sectors the image covers.",
+        "erase all covers main flash banks (*.flash) only, never OTP/UICR/info banks.",
         "adapter serial is required; target_config names the OpenOCD target script.",
     ),
 )

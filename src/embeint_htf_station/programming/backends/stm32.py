@@ -3,7 +3,12 @@
 Source: ST UM2237 (Rev 31). ``-w`` "is preceded by the erase operation" of the
 sectors it programs, so a no-erase request adds ``--skiperase`` (UM2237 section
 3.2.42, added in Rev 24 / STM32CubeProgrammer 2.16). Older CLIs without that
-option are not supported for no-erase programming.
+option are not supported for no-erase programming. ``--skiperase`` is placed
+before ``-w`` because the CLI runs commands in order.
+
+Defence in depth: the option is not bench-verified yet, and a CLI that ignored
+it would erase the sectors it writes. So with protected regions set, an
+``erase_mode: none`` image is also checked as if its sectors were erased.
 
 Scope: internal flash of STM32 MCUs supported by STM32CubeProgrammer through
 ST-LINK. STM32MP MPUs, external loaders, bootloader (UART/USB DFU) interfaces
@@ -21,6 +26,7 @@ from embeint_htf_station.programming.interface import (
     Operation,
     ProgramRequest,
     ProgrammingError,
+    check_protected_regions,
 )
 from embeint_htf_station.stages.base import StageLogger
 
@@ -91,7 +97,19 @@ class Stm32CubeProgrammerBackend(CliBackend):
         return tuple(command)
 
     async def program(self, request: ProgramRequest, logger: StageLogger) -> None:
-        self._check_program_request(request)
+        segments = self._check_program_request(request)
+        if request.erase is EraseMode.NONE and request.protected_regions:
+            assert segments is not None  # parsed because protected regions are set
+            try:
+                check_protected_regions(
+                    [segment.region for segment in segments], request.protected_regions, EraseMode.TOUCHED_RANGES,
+                    self.erase_granularity(), self.name,
+                )
+            except ProgrammingError as exc:
+                raise ProgrammingError(
+                    f"erase_mode none shares an erase sector with a protected region, and --skiperase is not "
+                    f"bench-verified, so this is refused: {exc}",
+                ) from None
         await self._run(self.program_command(request), logger)
 
     async def erase(self, mode: EraseMode, logger: StageLogger) -> None:

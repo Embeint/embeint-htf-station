@@ -235,10 +235,10 @@ command runs):
 | --- | --- | --- | --- | --- | --- |
 | program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skiperase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` (never the erasing `program` helper) |
 | program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned | ✓ `flash write_image erase` |
-| program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` | ✓ `flash erase_sector <bank> 0 last` for every bank |
+| program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` | ✓ `flash erase_sector <bank> 0 last` for every main flash bank (`*.flash`) |
 | Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — | — |
 | verify | ✓ `verify=VERIFY_READ` | ✓ `-v` | ✓ `verify-flash` | ✓ `read-memory` readback compare | ✓ `verify_image` |
-| standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` | ✓ every bank |
+| standalone erase (`mcu_erase`, `all` only) | ✓ `device erase --all` | ✓ `-e all` | ✓ `erase-flash` | ✓ `flash-erase-all` | ✓ every main flash bank (`*.flash`) |
 | recover (`mcu_recover`) | ✓ `device recover` | ✓ `-rdu` (RDP 1→0, mass erase) | — | — | — (target-specific in OpenOCD) |
 | reset (`mcu_reset`, `reset_after`) | ✓ | ✓ `-rst` | ✓ `--after hard-reset` | ✓ `reset` | ✓ `reset run` (without `reset_after`, the core halted for flashing is resumed) |
 | read memory (`hardware_id` with explicit address) | Nordic JLinkExe path | ✓ `--upload` | ✓ `read-flash` (flash offsets) | ✓ `read-memory` | ✓ `dump_image` |
@@ -260,13 +260,19 @@ each MCU family before production use. In particular:
 - STM32: confirm that the installed CubeProgrammer accepts `--skiperase` and
   exits with an error on unknown options. UM2237 spells it both `--skiperase`
   and `--skipErase`. Also confirm that its pre-download sector erase only
-  touches the image's sectors.
+  touches the image's sectors. Until then, an `erase_mode: none` image may not
+  share an erase sector with a protected region on this backend.
 - nRF53/nRF91: confirm that `ERASE_RANGES_TOUCHED_BY_FIRMWARE` never escalates
   to a full erase when an image contains UICR records. The automatic
   provisioned-range protection already rejects such images after provisioning.
 - ESP32: burn the Infuse ID on a sacrificial board of each chip type before
   production, and confirm the firmware reads it back.
-- OpenOCD: confirm the target script's flash driver and bank layout.
+- OpenOCD: confirm the target script's flash driver and bank layout. `all`
+  erases only banks named `*.flash` (the naming OpenOCD target scripts use for
+  main flash), so STM32 `.otp` and Nordic `.uicr` banks are skipped. A script
+  with no `*.flash` bank (for example `stm32h7x.cfg`, `bank1.cm7`) makes the
+  erase fail before anything is erased. The erase script was run in `tclsh`
+  against the `flash list` format, not in OpenOCD's Jim Tcl.
 
 ### Erase policy across backends
 
@@ -398,6 +404,10 @@ writing. It refuses to continue if the MAC differs from the run's
 - a different ID burned → fails; eFuse is never rewritten
 - blank → burns once, reads back and verifies
 
+The stage refuses to run once any earlier stage in the run has failed, so an
+irreversible burn never follows a failed test. With `provisioning_source:
+id_pool`, its `after:` dependencies are enforced like other reservation stages.
+
 Reruns match because the Infuse API returns the same ID for the same hardware
 ID, and the ID pool returns the row already claimed for the same DUT ID. With
 `provisioning_source: id_pool`, rerun with the DUT ID used for the first burn;
@@ -436,6 +446,9 @@ station never write-protects or read-protects the block.
   nrfutil's implicit `ERASE_ALL`. Stations that relied on it must set
   `erase_mode: all` (or `chip_erase_mode: ERASE_ALL`) explicitly. There is no
   compatibility switch that restores an implicit erase.
+- `infuse_validation_rtt` with `reset_before_capture` still resets with nrfutil,
+  and now rejects a programmer on any other backend instead of passing that
+  probe's serial number to nrfutil. Use an `mcu_reset` stage there instead.
 - Every tool invocation now has a timeout (`timeout_seconds`, default 600 s).
   Timeout or stage cancellation terminates the tool's process group.
 

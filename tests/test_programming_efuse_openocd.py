@@ -7,7 +7,9 @@ fixtures mirror ``espefuse`` 5.1 ``summary --format json`` output captured in
 from __future__ import annotations
 
 import json
+import shutil
 import struct
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -16,6 +18,7 @@ import pytest
 from embeint_htf_station.config import ProgrammerSettings, ProtectedRegionSettings, Settings, StageSettings, UicrWriteSettings
 from embeint_htf_station.programming import EraseMode, ProgramRequest, ProgrammingError, UnsupportedOperationError
 from embeint_htf_station.programming.backends.esp_efuse import block_image, layout_for, parse_summary
+from embeint_htf_station.programming.backends.openocd import _ERASE_ALL_BANKS as ERASE_MAIN_BANKS
 from embeint_htf_station.programming.backends.openocd import OpenOcdBackend
 from embeint_htf_station.programming.interface import CommandOutput, MemoryRegion
 from embeint_htf_station.stages import infuse_efuse
@@ -274,8 +277,7 @@ PREFIX = ("openocd", "-f", "interface/cmsis-dap.cfg", "-c", "adapter serial E661
 @pytest.mark.parametrize(("erase", "steps"), [
     (EraseMode.NONE, ("flash write_image {/fw/app.hex} 0 ihex",)),
     (EraseMode.TOUCHED_RANGES, ("flash write_image erase {/fw/app.hex} 0 ihex",)),
-    (EraseMode.ALL, ("for {set i 0} {$i < [llength [flash list]]} {incr i} {flash erase_sector $i 0 last}",
-                     "flash write_image {/fw/app.hex} 0 ihex")),
+    (EraseMode.ALL, (ERASE_MAIN_BANKS, "flash write_image {/fw/app.hex} 0 ihex")),
 ])
 async def test_openocd_program_never_uses_erasing_program_helper(erase, steps) -> None:
     runner = FakeRunner()
@@ -326,7 +328,7 @@ async def test_openocd_erase_reset_read_and_unsupported_recover(tmp_path: Path) 
     await backend.erase(EraseMode.ALL, Logger())
     await backend.reset(Logger())
     assert await backend.read_memory(0x1FFF7A10, 4, Logger()) == b"\x01\x02\x03\x04"
-    assert "flash erase_sector $i 0 last" in runner.commands[0][-3]
+    assert runner.commands[0][-5:] == ("-c", "reset init", "-c", ERASE_MAIN_BANKS, "-c", "shutdown")[1:]
     assert runner.commands[1][-3] == "reset run"
     with pytest.raises(UnsupportedOperationError, match="does not support recover"):
         await backend.recover(Logger())
@@ -586,3 +588,116 @@ async def test_hardware_id_blank_address_still_reads_esp32_factory_mac() -> None
                                           hardware_id_address=""), {"esp": ESP_S3}, runner)
     assert (await stage.run(Logger(), context)).outcome == "passed"
     assert context.get_output_value("hardware_id") == "240ac4112233"
+
+
+@pytest.mark.skipif(shutil.which("tclsh") is None, reason="tclsh not installed")
+@pytest.mark.parametrize(("banks", "erased", "error"), [
+    # stm32f4x.cfg: main flash plus an OTP bank that the stm32f2x driver refuses to erase
+    (["stm32f4x.flash", "stm32f4x.otp"], ["0"], None),
+    # nrf52.cfg: main flash plus UICR, which is never treated as generic flash
+    (["nrf52.flash", "nrf52.uicr"], ["0"], None),
+    (["x.bank1.flash", "x.otp", "x.bank2.flash"], ["0", "2"], None),
+    (["stm32h7x.bank1.cm7"], [], "no main flash bank"),
+])
+def test_openocd_erase_all_tcl_skips_otp_and_uicr_banks(banks, erased, error) -> None:
+    """Run the erase script in tclsh with a stand-in ``flash`` command (OpenOCD's flash list format)."""
+    listing = " ".join(f"{{name {name} driver d base 0 size 0 bus_width 0 chip_width 0 target t}}" for name in banks)
+    script = f"""
+proc flash {{args}} {{
+    if {{[lindex $args 0] eq "list"}} {{ return {{{listing}}} }}
+    puts "erase [lindex $args 1] [lrange $args 2 end]"
+}}
+if {{[catch {{{ERASE_MAIN_BANKS}}} message]}} {{ puts "error $message" }}
+"""
+    result = subprocess.run(["tclsh"], input=script, capture_output=True, text=True, check=True, timeout=10)
+    lines = result.stdout.splitlines()
+    assert [line.split()[1] for line in lines if line.startswith("erase")] == erased
+    assert all(line.endswith("0 last") for line in lines if line.startswith("erase"))
+    if error:
+        assert any(line.startswith("error") and error in line for line in lines)
+    else:
+        assert not any(line.startswith("error") for line in lines)
+
+
+# -- second review round -----------------------------------------------------
+
+async def test_runner_enforces_after_for_efuse_id_pool_stage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import uuid4
+
+    from embeint_htf_station.config import StageDependencySettings
+    from embeint_htf_station.stations.basic import BasicStation
+
+    touched: list[str] = []
+    monkeypatch.setattr(infuse_efuse, "allocate_variables", lambda *args: touched.append("reserve"))
+
+    async def read_state(self, logger):
+        touched.append("espefuse")
+        raise AssertionError("must not touch the chip")
+
+    monkeypatch.setattr(infuse_efuse.EspEfuse, "read_state", read_state)
+    stage = StageSettings(
+        name="Burn Infuse ID", kind="infuse_efuse_provisioning", programmer="esp", efuse_burn=True,
+        provisioning_source="id_pool", after=(StageDependencySettings(lane="other", stage="Verify"),),
+    )
+    settings = Settings(org_id="org", station_id="station", station_key="key", programmers=(ESP_S3,))
+
+    class Publisher:
+        async def publish(self, *args, **kwargs) -> None:
+            return None
+
+    result = await BasicStation(settings)._run_test(Publisher(), "DUT-1", str(uuid4()), stages=[stage], lane="left")
+    assert result.outcome == "failed" and touched == []
+
+
+async def test_efuse_refuses_to_burn_after_an_earlier_failure() -> None:
+    chip = EfuseChip()
+    stage, runner = efuse_stage(chip)
+    context = context_with_hardware_id()
+    context.prerequisites_passed = False
+    logger = Logger()
+    assert (await stage.run(logger, context)).outcome == "failed"
+    assert "earlier stage failed" in logger.entries[-1][1]
+    assert runner.commands == [] and chip.burned == []
+
+
+def test_coalesce_merges_only_segments_sharing_a_sector() -> None:
+    from embeint_htf_station.programming.image import Segment, coalesce
+
+    segments = (Segment(0x8000, b"\x01" * 0xC00), Segment(0x8E00, b"\x02" * 0x100), Segment(0xA000, b"\x03"))
+    merged = coalesce(segments, 0x1000)
+    assert [(s.address, len(s.data)) for s in merged] == [(0x8000, 0xF00), (0xA000, 1)]
+    assert merged[0].data[0xC00:0xE00] == b"\xff" * 0x200
+    # a segment ending exactly on a sector boundary does not pull in the next sector
+    assert len(coalesce((Segment(0x0, b"\x00" * 0x1000), Segment(0x1000, b"\x00")), 0x1000)) == 2
+
+
+async def test_stm32_no_erase_refuses_sharing_a_sector_with_protected_data(tmp_path: Path) -> None:
+    from embeint_htf_station.programming.backends.stm32 import Stm32CubeProgrammerBackend
+
+    programmer = ProgrammerSettings(name="st", kind="stlink", backend="stm32cubeprogrammer", serial_number="066D",
+                                    target_device="stm32f407vg", flash_sector_size=0x4000)
+    image = write_hex(tmp_path / "app.hex", [ela_record(0x0800), data_record(0x0000, b"\x00" * 4)])
+    runner = FakeRunner()
+    backend = Stm32CubeProgrammerBackend(programmer, runner)
+    same_sector = (MemoryRegion(0x08000100, 0x08000108, "id"),)
+    with pytest.raises(ProgrammingError, match="--skiperase is not bench-verified"):
+        await backend.program(ProgramRequest(image, protected_regions=same_sector), Logger())
+    assert runner.commands == []
+    other_sector = (MemoryRegion(0x08004000, 0x08004008, "id"),)
+    await backend.program(ProgramRequest(image, protected_regions=other_sector), Logger())
+    assert "--skiperase" in runner.commands[0]
+
+
+@pytest.mark.parametrize(("programmer", "message"), [
+    (OPENOCD, "uses backend openocd"),
+    (ProgrammerSettings(name="st", kind="stlink", serial_number="066D"), "unsupported programmer kind"),
+])
+def test_validation_reset_never_sends_other_probes_to_nrfutil(programmer, message) -> None:
+    from embeint_htf_station.stages.infuse_validation import InfuseValidationError, _nrfutil_reset_command
+
+    settings = StageSettings(name="validate", kind="infuse_validation_rtt", programmer=programmer.name)
+    with pytest.raises(InfuseValidationError, match=message):
+        _nrfutil_reset_command(settings, {programmer.name: programmer})
+    jlink = ProgrammerSettings(name="j", kind="jlink", serial_number=801001234)
+    assert _nrfutil_reset_command(settings.model_copy(update={"programmer": "j"}), {"j": jlink}) == (
+        "nrfutil", "device", "reset", "--serial-number", "801001234")
