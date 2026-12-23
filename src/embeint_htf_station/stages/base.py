@@ -49,6 +49,20 @@ class StageContext:
         self._captures: list[StageObservation] = []
         self._capture_total = 0
         self._capture_issues: list[str] = []
+        self._protected_regions: dict[tuple[int, int], str] = {}
+
+    def protect_region(self, name: str, start: int, end: int) -> None:
+        """Record device data written in this run that later programming must not write or erase.
+
+        Programming stages add these to their configured ``protected_regions``.
+        """
+        if start < 0 or end <= start:
+            raise ValueError("protected region must have a positive size")
+        self._protected_regions.setdefault((start, end), name)
+
+    @property
+    def protected_regions(self) -> tuple[tuple[str, int, int], ...]:
+        return tuple((name, start, end) for (start, end), name in sorted(self._protected_regions.items()))
 
     def begin_stage(self, index: int, name: str) -> None:
         self._stage_index = index

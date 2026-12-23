@@ -21,6 +21,10 @@ dependencies = [
     "structlog>=25.5.0",
 ]
 
+[project.optional-dependencies]
+# esptool 5.1 imports BitStream from bitstring's pre-4.4 API.
+esp-efuse = ["esptool==5.1.0", "bitstring<4.4"]
+
 [project.urls]
 Homepage = "https://github.com/Embeint/embeint-htf-station"
 Documentation = "https://github.com/Embeint/embeint-htf-station#readme"

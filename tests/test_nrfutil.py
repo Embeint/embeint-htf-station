@@ -162,4 +162,6 @@ async def test_nrfutil_stage_rejects_wrong_programmer_kind() -> None:
     result = await stage.run(logger, StageContext("DUT"))
 
     assert result.outcome == "failed"
-    assert logger.entries[-1] == ("error", "unsupported programmer kind for nrfutil: simulated")
+    assert logger.entries[-1][0] == "error"
+    assert logger.entries[-1][1].startswith("unsupported programmer kind for nrfutil: simulated;")
+    assert "set programmer backend" in logger.entries[-1][1]
