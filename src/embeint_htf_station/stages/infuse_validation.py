@@ -12,7 +12,8 @@ from typing import Protocol
 
 from embeint_htf_station.config import ProgrammerSettings, StageSettings
 from embeint_htf_station.stages.base import StageContext, StageLogger, StageResult
-from embeint_htf_station.programming.backends.nordic import FOREIGN_TARGET_PREFIXES
+from embeint_htf_station.programming.backends.nordic import FOREIGN_TARGET_PREFIXES, NrfutilBackend
+from embeint_htf_station.programming.interface import ProgrammingError
 from embeint_htf_station.programming.registry import LEGACY_BACKEND, builtin_capabilities
 from embeint_htf_station.stages.nrfutil import NrfutilError
 
@@ -497,7 +498,6 @@ def _nrfutil_reset_command(
     programmers: Mapping[str, ProgrammerSettings],
 ) -> tuple[str, ...]:
     programmer = _resolve_programmer(settings, programmers)
-    executable = "nrfutil"
     if programmer is not None:
         # The reset runs nrfutil; never send another backend's probe serial to
         # it. Programmers without a backend keep the legacy behaviour.
@@ -513,11 +513,13 @@ def _nrfutil_reset_command(
                 f"reset_before_capture resets with nrfutil, but programmer {programmer.name} uses backend "
                 f"{backend}; set reset_before_capture: false and reset with an mcu_reset stage instead",
             )
-        executable = programmer.executable or executable
-    command = [executable, "device", "reset"]
-    if programmer is not None and programmer.serial_number is not None:
-        command.extend(("--serial-number", str(programmer.serial_number)))
-    return tuple(command)
+        if not backend and kind != "jlink":
+            # Preserve custom legacy probe names only for implicit Nordic selection.
+            programmer = programmer.model_copy(update={"kind": "jlink"})
+    try:
+        return NrfutilBackend(programmer).device_command(("reset",))
+    except ProgrammingError as exc:
+        raise InfuseValidationError(str(exc)) from None
 
 
 def _rtt_telnet_port(settings: StageSettings, programmer: ProgrammerSettings | None) -> int:

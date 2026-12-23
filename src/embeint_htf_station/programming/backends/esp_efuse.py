@@ -27,12 +27,12 @@ from __future__ import annotations
 
 import json
 import re
-import tempfile
+import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from embeint_htf_station.programming.interface import ProgrammingError
+from embeint_htf_station.programming.runner import CommandFailedError
 from embeint_htf_station.stages.base import StageLogger
 
 BLOCK_SIZE = 32
@@ -111,7 +111,7 @@ def parse_factory_mac(data: dict[str, Any]) -> str:
     value = _field(data, "MAC") or ""
     match = _MAC.match(value)
     if match is None or "OK" not in value:
-        raise EfuseError(f"espefuse did not report a valid factory MAC ({value or 'missing'})")
+        raise EfuseError("espefuse did not report a valid factory MAC")
     return match.group(1).replace(":", "").lower()
 
 
@@ -173,6 +173,13 @@ def block_image(infuse_id: int, layout: InfuseIdLayout) -> bytes:
     return bytes(data)
 
 
+class PrivateToolLog:
+    """Keep raw eFuse stdout and stderr out of station logs, including on error."""
+
+    async def log(self, level: str, msg: str) -> None:
+        pass
+
+
 class EspEfuse:
     """espefuse invocations for one programmer, sharing the esptool backend's runner and timeout."""
 
@@ -181,17 +188,25 @@ class EspEfuse:
         self.chip: str = backend.chip
         self.layout = layout_for(self.chip)
 
-    def base_args(self) -> list[str]:
-        return espefuse_args(self._backend)
+    async def _invoke(self, *args: str) -> str:
+        programmer = self._backend.programmer
+        command = (
+            sys.executable, "-m", "embeint_htf_station.programming.backends.efuse_worker",
+            "--chip", self.chip, "--port", str(programmer.port), "--baud", str(programmer.baud_rate or 115200),
+            *args,
+        )
+        try:
+            output = await self._backend._run(command, PrivateToolLog())
+        except CommandFailedError as exc:
+            if exc.exit_code == 10:
+                raise EfuseError("install embeint-htf-station[esp-efuse] in the station environment") from None
+            if exc.exit_code == 11:
+                raise EfuseError("device identity or eFuse state changed before burn; refusing to write") from None
+            raise EfuseError(f"eFuse {args[0]} failed (exit {exc.exit_code}); check the device before retrying") from None
+        return str(output.stdout)
 
     async def read_state(self, logger: StageLogger) -> EfuseState:
-        output = await self._backend._run((*self.base_args(), "summary", "--format", "json"), logger)
-        return parse_summary(output.stdout, self.layout)
+        return parse_summary(await self._invoke("summary"), self.layout)
 
-    async def burn_infuse_id(self, infuse_id: int, logger: StageLogger) -> None:
-        with tempfile.TemporaryDirectory(prefix="htf-efuse-") as directory:
-            path = Path(directory) / "infuse-id-block.bin"
-            path.write_bytes(block_image(infuse_id, self.layout))
-            await self._backend._run(
-                (*self.base_args(), "--do-not-confirm", "burn-block-data", self.layout.block, str(path)), logger,
-            )
+    async def burn_infuse_id(self, infuse_id: int, expected_mac: str) -> None:
+        await self._invoke("burn", "--expected-mac", expected_mac, "--infuse-id", str(infuse_id))

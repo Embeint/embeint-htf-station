@@ -111,6 +111,9 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         except InfuseProvisioningError as exc:
             raise InfuseProvisioningError(f"{exc}{claimed}") from None
 
+        # Allocation can take seconds. Recheck even on an idempotent rerun.
+        if await efuse.read_state(logger) != state:
+            raise EfuseError(f"connected chip MAC or eFuse data changed during allocation; refusing to burn{claimed}")
         if current == infuse_id:
             self._record(context, reservation)
             self._publish(context, state.factory_mac, raw_id, infuse_id, "already_provisioned")
@@ -130,8 +133,11 @@ class InfuseEfuseProvisioningStage(InfuseProvisioningStage):
         # still leaves it in the run for reconciliation; a mismatch above never does.
         self._record(context, reservation)
         await logger.log("info", f"burning Infuse ID 0x{infuse_id:016X} into eFuse (irreversible)")
-        await efuse.burn_infuse_id(infuse_id, logger)
-        readback = (await efuse.read_state(logger)).infuse_id(efuse.layout)
+        await efuse.burn_infuse_id(infuse_id, state.factory_mac)
+        verified = await efuse.read_state(logger)
+        if verified.factory_mac != state.factory_mac:
+            raise EfuseError("eFuse readback MAC differs from the original chip; reconcile the burn before retrying")
+        readback = verified.infuse_id(efuse.layout)
         if readback != infuse_id:
             raise EfuseError(f"eFuse readback 0x{readback:016X} does not match burned Infuse ID 0x{infuse_id:016X}")
         self._publish(context, state.factory_mac, raw_id, infuse_id, "burned")

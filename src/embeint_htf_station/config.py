@@ -6,7 +6,10 @@ from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import field_validator, AliasChoices, BaseModel, Field, ValidationError, model_validator
+from pydantic import (
+    AliasChoices, BaseModel, Field, SerializerFunctionWrapHandler, ValidationError,
+    field_validator, model_serializer, model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -85,7 +88,7 @@ class StageSettings(BaseModel):
     load_address: int | None = None
     protected_regions: tuple[ProtectedRegionSettings, ...] = ()
     #: Explicit consent for irreversible eFuse burning (infuse_efuse_provisioning).
-    efuse_burn: bool = False
+    efuse_burn: bool = Field(default=False, strict=True)
     number_of_tests: int | None = None
     test_timeout_seconds: float = 60.0
     tests: tuple[str, ...] = ()
@@ -104,6 +107,15 @@ class StageSettings(BaseModel):
     locks: tuple[str, ...] = ()
     after: tuple[StageDependencySettings, ...] = ()
     capture: dict[str, str] = Field(default_factory=dict)
+
+    @model_serializer(mode="wrap")
+    def serialize_stage(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Runtime interpolation and serialized plans must not manufacture an
+        # explicit ERASE_NONE that conflicts with a generic erase request.
+        data = handler(self)
+        if "chip_erase_mode" not in self.model_fields_set:
+            data.pop("chip_erase_mode", None)
+        return data
 
     @field_validator("name")
     @classmethod
@@ -561,6 +573,23 @@ def _parse_stage_settings_item_unchecked(
     if not isinstance(name, str) or not name.strip():
         raise ConfigError(f"{label} requires a non-empty name")
 
+    # Never let spelling precedence override explicit safety settings.
+    for snake, camel in (
+        ("erase_mode", "eraseMode"), ("chip_erase_mode", "chipEraseMode"),
+        ("protected_regions", "protectedRegions"), ("efuse_burn", "efuseBurn"),
+        ("load_address", "loadAddress"), ("reset_after", "resetAfter"),
+    ):
+        if snake in raw_stage and camel in raw_stage:
+            raise ConfigError(f"{label} sets both {snake} and {camel}; use only one spelling")
+    # Preserve omission so an explicit ERASE_NONE cannot be mistaken for the default.
+    erase_fields: dict[str, Any] = {}
+    for key in ("chip_erase_mode", "chipEraseMode"):
+        if key in raw_stage:
+            erase_fields["chip_erase_mode"] = raw_stage[key]
+    for key in ("erase_mode", "eraseMode"):
+        if key in raw_stage:
+            erase_fields["erase_mode"] = _optional_str(raw_stage[key])
+
     return StageSettings(
         name=name.strip(),
         kind=str(raw_stage.get("kind", "print")),
@@ -572,8 +601,7 @@ def _parse_stage_settings_item_unchecked(
         firmware_id=_optional_str(raw_stage.get("firmware_id", raw_stage.get("firmwareId"))),
         firmware_version=str(raw_stage.get("firmware_version", raw_stage.get("firmwareVersion", "latest"))),
         path=_optional_str(raw_stage.get("path")),
-        chip_erase_mode=raw_stage.get("chip_erase_mode", raw_stage.get("chipEraseMode", "ERASE_NONE")),
-        erase_mode=_optional_str(raw_stage.get("erase_mode", raw_stage.get("eraseMode"))),
+        **erase_fields,
         verify=_bool(raw_stage.get("verify", True), "verify"),
         reset_after=_bool(raw_stage.get("reset_after", raw_stage.get("resetAfter", False)), "reset_after"),
         load_address=raw_stage.get("load_address", raw_stage.get("loadAddress")),

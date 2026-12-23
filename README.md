@@ -226,14 +226,14 @@ from a target name.
 | `stm32cubeprogrammer` | `STM32_Programmer_CLI` (STM32CubeProgrammer ≥ 2.16) | `stlink` (SWD or JTAG) | Internal flash of STM32 Cortex-M MCUs supported by STM32CubeProgrammer. Not STM32MP, external loaders or the UART/USB bootloader interfaces |
 | `esptool` | `esptool` ≥ 5.0 | `serial` | ESP32, ESP32-S2, ESP32-S3, ESP32-C2, ESP32-C3, ESP32-C6, ESP32-H2 SPI flash through the ROM serial bootloader |
 | `blhost` | NXP SPSDK `blhost` | `serial` (UART ISP) or `usb` (USB-HID ISP) | Internal flash (memory ID 0) of LPC55S0x/S1x/S2x/S6x and MCX N94x/N54x through the ROM bootloader |
-| `openocd` | `openocd` ≥ 0.12 | `jlink` or `cmsis-dap` (SWD or JTAG) | Any target with an OpenOCD target script (`target_config`, e.g. `target/stm32f4x.cfg`) and flash driver |
+| `openocd` | `openocd` ≥ 0.12 | `jlink` or `cmsis-dap` (SWD or JTAG) | Targets with a flash driver and `target_config`. No-erase support is limited to the scripts below. |
 
 Capability and operation matrix ("✓" = implemented; "—" = rejected before any
 command runs):
 
 | Operation / erase | `nrfutil` | `stm32cubeprogrammer` | `esptool` | `blhost` | `openocd` |
 | --- | --- | --- | --- | --- | --- |
-| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skipErase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` (never the erasing `program` helper) |
+| program, `erase_mode: none` (default) | ✓ `chip_erase_mode=ERASE_NONE` | ✓ `--skipErase -w` | — esptool always erases the 4 KiB sectors it writes | ✓ `write-memory` only | ✓ `flash write_image` on reviewed drivers only |
 | program, `touched_ranges` | ✓ `ERASE_RANGES_TOUCHED_BY_FIRMWARE` | ✓ `-w` (CubeProgrammer pre-download sector erase) | ✓ `write-flash` | ✓ `flash-erase-region`, sector-aligned | ✓ `flash write_image erase` |
 | program, `all` | ✓ `ERASE_ALL` | ✓ `-e all -w` | ✓ `write-flash --erase-all` | ✓ `flash-erase-all` | ✓ `flash erase_sector <bank> 0 last` for every main flash bank (`*.flash`) |
 | Nordic `ERASE_CTRL_AP` | ✓ (`chip_erase_mode` only) | — | — | — | — |
@@ -251,9 +251,8 @@ injected runners; they never start a vendor tool or touch a probe. The
 `nrfutil` command shapes come from the existing Nordic stages. The STM32,
 esptool, espefuse, blhost and OpenOCD command lines follow primary
 documentation (ST UM2237 Rev 31, the esptool/espefuse 5.x docs, the SPSDK
-blhost docs, the OpenOCD user guide and `startup.tcl`). The espefuse summary
-JSON and burn commands were also run against espefuse 5.1 in its `--virt`
-virtual-chip mode. They have
+blhost docs, the OpenOCD user guide and `startup.tcl`). The eFuse helper was also
+tested with espefuse 5.1 virtual chips for all six supported chip types. These operations have
 **not** been validated on hardware in this repository. Run a bench check on
 each MCU family before production use. In particular:
 
@@ -286,9 +285,25 @@ If a tool cannot program without erasing (esptool), `erase_mode: none` fails
 before any command runs, and the error names the erase mode to set. A Nordic
 `chip_erase_mode` other than `ERASE_NONE` on a non-Nordic backend is rejected
 with the same guidance. On Nordic stages, `chip_erase_mode` remains supported.
-If both are set, they must agree (`ERASE_RANGES_TOUCHED_BY_FIRMWARE` =
-`touched_ranges`, `ERASE_ALL` = `all`). `verify` defaults to `true`, and
-`reset_after` defaults to `false`.
+If both are set, they must agree, including an explicit `ERASE_NONE`.
+Use only one spelling of each programming field per stage. For example,
+setting both `efuse_burn` and `efuseBurn` fails configuration validation.
+`verify` defaults to `true` and `reset_after` defaults to `false`.
+
+OpenOCD drivers can erase during a write even when the command omits
+`erase`. The [SAM3 driver](https://github.com/openocd-org/openocd/blob/v0.12.0/src/flash/nor/at91sam3.c#L3327)
+does this. The station accepts no-erase requests only for the following
+stock scripts and checks every bank returned by `flash list` before writing.
+
+| Target script | Required driver |
+| --- | --- |
+| `target/stm32f4x.cfg` | `stm32f2x` |
+| `target/stm32l4x.cfg` | `stm32l4x` |
+| `target/nrf52.cfg` | `nrf5` |
+
+A different script requires explicit erase consent. An empty bank list or a
+driver mismatch, including an extra external bank, stops the no-erase write.
+Use trusted stock scripts and check the installed OpenOCD version on the bench.
 
 `protected_regions` lists address ranges a programming stage must neither write
 nor erase, for example a product's provisioned identity record. Before any tool
@@ -320,14 +335,13 @@ load address), S-record, or a `.zip` whose firmware members are all Intel HEX
 parsed off the event loop, as contiguous chunks. The station knows no
 universal register map: addresses come from product configuration.
 
-Ranges written by `infuse_provisioning` are protected automatically for the
-rest of the run. A later release `firmware_flash` that would write them, or
-range-erase the page holding them, fails before any command runs, as do
-`mcu_erase` and `mcu_recover`. A release whose layout cannot be read (an nRF91
-modem firmware `.zip` or a DFU package) still flashes with no erase, with a
-warning that it was not checked against those ranges; with any erase it is
-refused. `mcu_erase` and `mcu_recover` also refuse to run
-when the stage configures `protected_regions`, rather than ignoring them. Across
+Before `infuse_provisioning` starts a write, it protects the planned ranges
+for the rest of the run. A timeout or failed verification leaves that protection
+in place because the device may already contain the ID. Later flashes must
+have a readable layout and must preserve those ranges, even with no erase.
+Program opaque packages such as nRF91 modem ZIPs before provisioning, or
+supply a release with a checkable layout. Standalone erase and recovery
+refuse to run with configured or recorded protected ranges. Across
 separate runs (for example rework), configure `protected_regions` on the
 release stage.
 
@@ -411,9 +425,21 @@ whenever the same hardware ID asks again.
         locks: [infuse_api]             # provisioning_source: infuse_api (default) or id_pool
 ```
 
-The stage first reads the factory MAC and the user eFuse block, without
-writing. It refuses to continue if the MAC differs from the run's
-`hardware_id`. It then obtains the Infuse ID:
+Install `embeint-htf-station[esp-efuse]` in the station Python environment
+(`uv sync --extra esp-efuse` in this checkout). Permanent provisioning uses
+the [espefuse Python API](https://docs.espressif.com/projects/esptool/en/latest/esp32/espefuse/scripting.html)
+in a subprocess with the programmer timeout. A missing dependency fails
+before ID allocation. Other backends and ordinary ESP32 flashing do not
+require this extra.
+
+The station locks the configured serial port across stages using that port
+on concurrent lanes, including the ID lookup. Keep the board seated and
+exclude other processes from the fixture. The stage checks the MAC against
+any earlier `hardware_id`, then checks the MAC and user block again after
+allocation. The worker validates the MAC and blank slot on the same open
+connection that issues the burn. Readback must match both the MAC and ID.
+The stage requests only the necessary fields and suppresses raw eFuse tool
+output in station logs.
 
 - same ID already burned → passes without burning (safe rework)
 - a different ID burned → fails; eFuse is never rewritten
@@ -433,7 +459,7 @@ reserved, so a later `commit_variables` stage matches), `efuse.infuse_id`
 (`0x` + 16 hex digits) and `efuse.status` (`burned` or `already_provisioned`).
 With the ID pool, `efuse.claimed_reservation` names the reserved row as soon as
 it is claimed, so a row claimed by a failed run can be reconciled.
-`espefuse` is taken from next to the programmer's `executable` (for example
+For standalone `hardware_id`, the `espefuse` CLI is taken from next to the programmer's `executable` (for example
 `/opt/esptool/esptool.py` → `/opt/esptool/espefuse.py`), otherwise from `PATH`.
 
 **Storage contract** (Infuse firmware must read the same location; upstream
@@ -471,7 +497,8 @@ station never write-protects or read-protects the block.
   `backend` names another tool, or whose kind belongs to another built-in
   backend (`stlink`, `serial`, `usb`, `cmsis-dap`), instead of passing that
   probe's serial number to nrfutil; use an `mcu_reset` stage there instead.
-  Other programmers without a `backend` behave as before.
+  Explicit `backend: nrfutil` also validates the probe kind and target before reset.
+  Other legacy probe names without a `backend` remain supported.
 - Every programming tool invocation now has a timeout (`timeout_seconds`,
   default 600 s, up to 3600 s), including legacy nrfutil stages and the
   J-Link `hardware_id` read (which also honours `transport` and `speed_khz`

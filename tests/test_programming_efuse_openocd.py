@@ -11,6 +11,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from embeint_htf_station.config import ProgrammerSettings, ProtectedRegionSettin
 from embeint_htf_station.programming import EraseMode, ProgramRequest, ProgrammingError, UnsupportedOperationError
 from embeint_htf_station.programming.backends.esp_efuse import block_image, layout_for, parse_summary
 from embeint_htf_station.programming.backends.openocd import _ERASE_ALL_BANKS as ERASE_MAIN_BANKS
-from embeint_htf_station.programming.backends.openocd import OpenOcdBackend
+from embeint_htf_station.programming.backends.openocd import OpenOcdBackend, _require_driver
 from embeint_htf_station.programming.interface import CommandOutput, MemoryRegion
 from embeint_htf_station.stages import infuse_efuse
 from embeint_htf_station.stages.base import StageContext
@@ -59,8 +60,9 @@ class EfuseChip:
         self.resets = 0
 
     def __call__(self, command: tuple[str, ...]) -> CommandOutput | None:
-        if "burn-block-data" in command:
-            data = Path(command[-1]).read_bytes()
+        if "burn" in command:
+            layout = layout_for(command[command.index("--chip") + 1])
+            data = block_image(int(command[-1]), layout)
             self.burned.append(data)
             self.block = bytes(a | b for a, b in zip(self.block, data))
             if self.corrupt_readback:
@@ -137,12 +139,12 @@ async def test_blank_chip_is_burned_once_and_verified() -> None:
     context = context_with_hardware_id()
     logger = Logger()
     assert (await stage.run(logger, context)).outcome == "passed", logger.entries
-    burn = next(command for command in runner.commands if "burn-block-data" in command)
-    assert burn[:-1] == ("espefuse", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud", "460800",
-                         "--before", "default-reset", "--do-not-confirm", "burn-block-data", "BLOCK_USR_DATA")
+    burn = next(command for command in runner.commands if "burn" in command)
+    assert burn == (sys.executable, "-m", "embeint_htf_station.programming.backends.efuse_worker",
+                    "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud", "460800",
+                    "burn", "--expected-mac", "240ac4112233", "--infuse-id", str(INFUSE_ID))
     assert chip.burned == [block_image(INFUSE_ID, layout_for("esp32s3"))]
-    assert [command[-3:] for command in runner.commands if "summary" in command] == [
-        ("summary", "--format", "json")] * 2  # before and after the burn
+    assert sum("summary" in command for command in runner.commands) == 3
     assert context.get_output_value("provisioning.infuse_id") == f"0x{INFUSE_ID:016X}"
     assert context.get_output_value("efuse.infuse_id") == f"0x{INFUSE_ID:016X}"
     assert context.get_output_value("efuse.status") == "burned"
@@ -153,7 +155,7 @@ async def test_already_provisioned_chip_passes_without_burning() -> None:
     stage, runner = efuse_stage(chip)
     context = context_with_hardware_id()
     assert (await stage.run(Logger(), context)).outcome == "passed"
-    assert chip.burned == [] and not any("burn-block-data" in command for command in runner.commands)
+    assert chip.burned == [] and not any("burn" in command for command in runner.commands)
     assert context.get_output_value("efuse.status") == "already_provisioned"
 
 
@@ -186,7 +188,7 @@ async def test_classic_esp32_burns_offset_24_and_requires_coding_scheme_none() -
                      mac_status="(CRC 0x0d OK)")
     stage, runner = efuse_stage(chip, ESP32)
     assert (await stage.run(Logger(), context_with_hardware_id())).outcome == "passed"
-    assert next(c for c in runner.commands if "burn-block-data" in c)[-2] == "BLOCK3"
+    assert chip.burned == [block_image(INFUSE_ID, layout_for("esp32"))]
     assert chip.block[0:7] == bytes(existing[0:7]) and int.from_bytes(chip.block[24:], "little") == INFUSE_ID
 
     three_quarter = EfuseChip(bytes(32), block_name="BLOCK3", coding="3/4 (BLK1-3 len=192 bits)",
@@ -281,7 +283,7 @@ PREFIX = ("openocd", "-f", "interface/cmsis-dap.cfg", "-c", "adapter serial E661
 
 
 @pytest.mark.parametrize(("erase", "steps"), [
-    (EraseMode.NONE, ("flash write_image {/fw/app.hex} 0 ihex",)),
+    (EraseMode.NONE, (_require_driver("stm32f2x"), "flash write_image {/fw/app.hex} 0 ihex",)),
     (EraseMode.TOUCHED_RANGES, ("flash write_image erase {/fw/app.hex} 0 ihex",)),
     (EraseMode.ALL, (ERASE_MAIN_BANKS, "flash write_image {/fw/app.hex} 0 ihex")),
 ])
@@ -474,10 +476,8 @@ async def test_release_zip_after_provisioning_is_checked_not_blocked(tmp_path: P
         (zipped("release.zip", {"manifest.json": b"{}", "app.hex": app}), {}, None),
         (zipped("bad.zip", {"manifest.json": b"{}", "app.hex": app, "uicr.hex": uicr}), {},
          "overlapping protected region Provision:infuse_id"),
-        # run-recorded ranges + no erase: an unreadable image is allowed with a warning
-        (modem, {}, "warning"),
-        (dfu, {}, "warning"),
-        # ...but never with an erase, or when protected_regions are configured explicitly
+        (modem, {}, "must be checked before writing"),
+        (dfu, {}, "must be checked before writing"),
         (dfu, {"chip_erase_mode": "ERASE_RANGES_TOUCHED_BY_FIRMWARE"},
          "cannot determine the address layout of app.bin in dfu.zip"),
         (dfu, {"protected_regions": configured}, "cannot determine the address layout of app.bin in dfu.zip"),
@@ -490,13 +490,9 @@ async def test_release_zip_after_provisioning_is_checked_not_blocked(tmp_path: P
             {"j": ProgrammerSettings(name="j", kind="jlink")}, Firmware(image), runner,  # type: ignore[arg-type]
         )
         outcome = (await stage.run(logger, context)).outcome
-        warnings = [text for level, text in logger.entries if level == "warning"]
-        if message in (None, "warning"):
+        if message is None:
             assert outcome == "passed", logger.entries
             assert len(runner.commands) == 1 and "ERASE_NONE" in " ".join(runner.commands[0])
-            assert bool(warnings) == (message == "warning")
-            if warnings:
-                assert "not checked against ranges written earlier in this run" in warnings[0]
         else:
             assert outcome == "failed" and message in logger.entries[-1][1], logger.entries
             assert runner.commands == []
@@ -1370,7 +1366,7 @@ async def test_cancelled_identity_read_starts_no_further_tools() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert [call[-1] for call in calls] == ["json"]  # only the espefuse summary; no restart after abort
+    assert [call[-1] for call in calls] == ["MAC"]  # only the espefuse summary; no restart after abort
 
 
 @pytest.mark.parametrize("kind", ["stlink", "serial", "cmsis-dap", "usb"])
@@ -1559,3 +1555,153 @@ stages:
 """
     with pytest.raises(ConfigError, match=r"protected_regions\[2\]: address"):
         parse_stage_settings_from_yaml_text(text)
+
+
+@pytest.mark.parametrize("script", ["target/at91sam3ax_8x.cfg", "custom/stm32f4x.cfg"])
+async def test_openocd_unknown_write_semantics_require_explicit_erase(script: str) -> None:
+    runner = FakeRunner()
+    backend = OpenOcdBackend(OPENOCD.model_copy(update={"target_config": script}), runner)
+    assert EraseMode.NONE not in backend.capabilities.program_erase_modes
+    with pytest.raises(ProgrammingError, match="explicitly set erase_mode"):
+        await backend.program(ProgramRequest(Path("app.hex")), Logger())
+    assert not runner.commands
+    await backend.program(ProgramRequest(Path("app.hex"), EraseMode.TOUCHED_RANGES), Logger())
+    assert "flash write_image erase {app.hex} 0 ihex" in runner.commands[0]
+
+
+@pytest.mark.skipif(shutil.which("tclsh") is None, reason="tclsh not installed")
+@pytest.mark.parametrize(("banks", "allowed"), [
+    ("{driver stm32f2x} {driver stm32f2x}", True),
+    ("{driver stm32f2x} {driver at91sam3}", False),
+    ("{driver unknown}", False),
+    ("", False),
+])
+def test_openocd_no_erase_checks_loaded_drivers(banks: str, allowed: bool) -> None:
+    script = (
+        f"proc flash {{cmd}} {{return {{{banks}}}}}\n"
+        f"puts [catch {{{_require_driver('stm32f2x')}}}]\n"
+    )
+    result = subprocess.run(["tclsh"], input=script, capture_output=True, text=True, check=True, timeout=10)
+    assert result.stdout.strip() == ("0" if allowed else "1")
+
+
+async def test_comment_cannot_bypass_recorded_range_check(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    image = write_hex(tmp_path / "app.hex", ["# release", ela_record(0x800), data_record(0x1000, bytes(8))])
+    request = ProgramRequest(image, recorded_regions=(MemoryRegion(0x08001000, 0x08001008, "id"),))
+    with pytest.raises(ProgrammingError, match="must be checked before writing"):
+        await OpenOcdBackend(OPENOCD, runner).program(request, Logger())
+    assert not runner.commands
+
+
+async def test_failed_verify_protects_the_attempted_write(tmp_path: Path) -> None:
+    def verify_failed(command):
+        raise ProgrammingError("write completed, verify failed")
+
+    runner = FakeRunner(respond=verify_failed)
+    context = StageContext("DUT")
+    assert (await uicr_provisioning(tmp_path, runner).run(Logger(), context)).outcome == "failed"
+    assert context.protected_regions == (("Provision:infuse_id", 0x00FF8000, 0x00FF8008),)
+    runner.respond = None
+    recover = McuRecoverStage(StageSettings(name="recover", programmer="j"),
+                              {"j": ProgrammerSettings(name="j", kind="jlink")}, runner)
+    assert (await recover.run(Logger(), context)).outcome == "failed"
+    assert len(runner.commands) == 1 and "program" in runner.commands[0]
+
+
+@pytest.mark.parametrize("change", ["mac", "block"])
+async def test_device_changed_during_allocation_stops_burn(change: str) -> None:
+    chip = EfuseChip()
+    stage, runner = efuse_stage(chip)
+
+    def allocate(*args):
+        if change == "mac":
+            chip.summary_args["mac"] = "24:0a:c4:44:55:66"
+        else:
+            chip.block = bytes(31) + b"\x01"
+        return {"infuse_id": str(INFUSE_ID)}
+
+    stage._resolve_infuse_values = allocate
+    context = context_with_hardware_id()
+    assert (await stage.run(Logger(), context)).outcome == "failed"
+    assert context.get_output_value("efuse.status") is None
+    assert not any("burn" in cmd for cmd in runner.commands)
+
+
+async def test_correct_id_on_different_readback_mac_is_a_failure() -> None:
+    class Swapped(EfuseChip):
+        def __call__(self, command):
+            if self.burned:
+                self.summary_args["mac"] = "24:0a:c4:44:55:66"
+            return super().__call__(command)
+
+    chip = Swapped()
+    stage, _ = efuse_stage(chip)
+    context = context_with_hardware_id()
+    logger = Logger()
+    assert (await stage.run(logger, context)).outcome == "failed"
+    assert "readback MAC" in logger.entries[-1][1]
+    assert len(chip.burned) == 1 and context.get_output_value("efuse.status") is None
+
+
+@pytest.mark.parametrize(("mac", "block", "allowed"), [
+    (MAC, bytes(32), True),
+    ("24:0a:c4:44:55:66", bytes(32), False),
+    (MAC, bytes(31) + b"\x01", False),
+    (MAC, b"\x01" + bytes(31), False),
+])
+def test_worker_rechecks_identity_and_slot_on_the_burn_connection(mac, block, allowed) -> None:
+    from embeint_htf_station.programming.backends.efuse_worker import transact
+
+    writes = []
+
+    class Connection:
+        def summary(self, efuses_to_show, format, file):
+            assert efuses_to_show == ["MAC", "BLOCK_USR_DATA"] and format == "json"
+            file.write(summary(block, mac=mac).stdout)
+
+        def burn_block_data(self, blocks, files):
+            writes.append((blocks, files[0].read()))
+
+    if allowed:
+        transact(Connection(), "esp32s3", "240ac4112233", INFUSE_ID)
+        assert writes == [(["BLOCK_USR_DATA"], block_image(INFUSE_ID, layout_for("esp32s3")))]
+    else:
+        with pytest.raises(ProgrammingError):
+            transact(Connection(), "esp32s3", "240ac4112233", INFUSE_ID)
+        assert not writes
+
+
+async def test_efuse_tool_output_is_private_even_on_failure() -> None:
+    from embeint_htf_station.programming.backends.espressif import EsptoolBackend
+    from embeint_htf_station.programming.backends.esp_efuse import EspEfuse
+    from embeint_htf_station.programming.runner import CommandFailedError
+
+    async def noisy(args, logger):
+        if "read-mac" in args:
+            return None
+        await logger.log("info", '{"BLOCK1": "private-data"}')
+        await logger.log("warning", "private-data")
+        if "burn" in args:
+            raise CommandFailedError("python", 11)
+        if args[0] == "espefuse":
+            assert args[-4:] == ("summary", "--format", "json", "MAC")
+        return summary(bytes(32))
+
+    logger = Logger()
+    backend = EsptoolBackend(ESP_S3, noisy)
+    assert await backend.read_identity(logger) == "240ac4112233"
+    efuse = EspEfuse(backend)
+    state = await efuse.read_state(logger)
+    with pytest.raises(ProgrammingError, match="refusing to write"):
+        await efuse.burn_infuse_id(INFUSE_ID, state.factory_mac)
+    assert "private-data" not in str(logger.entries)
+
+
+@pytest.mark.parametrize("kind", ["stlink", "jlink"])
+def test_explicit_nrfutil_validation_reset_rejects_foreign_targets(kind: str) -> None:
+    from embeint_htf_station.stages.infuse_validation import InfuseValidationError, _nrfutil_reset_command
+
+    programmer = ProgrammerSettings(name="p", kind=kind, backend="nrfutil", target_device="stm32l476rg")
+    with pytest.raises(InfuseValidationError, match="kind stlink|not a Nordic device"):
+        _nrfutil_reset_command(StageSettings(name="validate", programmer="p"), {"p": programmer})

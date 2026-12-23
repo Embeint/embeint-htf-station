@@ -90,7 +90,7 @@ plans:
       - name: ESP32 read factory MAC
         kind: hardware_id                # factory MAC via espefuse, no address needed
       - name: ESP32 burn Infuse ID
-        kind: infuse_efuse_provisioning
+        kind: infuse_efuse_provisioning  # install embeint-htf-station[esp-efuse]
         efuse_burn: true                 # irreversible; burns once, reruns verify the same ID
         locks: [infuse_api]
       - name: ESP32 flash merged image

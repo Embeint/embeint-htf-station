@@ -135,10 +135,8 @@ class ProgramRequest:
     protected_regions: tuple[MemoryRegion, ...] = ()
     #: Vendor-specific erase override, e.g. Nordic ``ERASE_CTRL_AP``.
     vendor_erase_mode: str | None = None
-    #: Ranges written earlier in this run (e.g. by ``infuse_provisioning``). They
-    #: are checked whenever the image layout can be read. An image whose layout
-    #: cannot be read (an nRF91 modem or DFU ``.zip``) is still allowed with no
-    #: erase, because nothing outside what the tool writes is erased.
+    #: Planned writes from earlier provisioning attempts, including uncertain outcomes.
+    #: As with configured guards, the image layout must be known even without erase.
     recorded_regions: tuple[MemoryRegion, ...] = ()
 
     @property

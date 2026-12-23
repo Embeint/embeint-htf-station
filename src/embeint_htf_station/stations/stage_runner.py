@@ -5,6 +5,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
 
@@ -322,7 +323,13 @@ class StageRunner:
     ) -> StageResult:
         stage_logger = StageScopedLogger(logger, stage_settings.name, dut_id=run_context.dut_id, run_id=run_id)
         await stage_logger.start()
-        lock_names = sorted(stage_settings.locks)
+        # Hold the serial link across the entire stage, including remote ID
+        # allocation and readback. Different programmer names can share a port.
+        resources = set(stage_settings.locks)
+        for programmer in self._settings.programmers:
+            if programmer.name == stage_settings.programmer and programmer.port:
+                resources.add(f"serial:{Path(programmer.port).resolve()}")
+        lock_names = sorted(resources)
         locks = [self._stage_locks.setdefault(name, asyncio.Lock()) for name in lock_names]
         acquired_locks: list[asyncio.Lock] = []
         try:

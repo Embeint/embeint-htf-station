@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from embeint_htf_station.programming import image as images
@@ -36,6 +37,7 @@ from embeint_htf_station.programming.backends.base import CliBackend
 from embeint_htf_station.programming.interface import (
     Capabilities,
     EraseMode,
+    EraseRequiredError,
     Operation,
     ProgramRequest,
     ProgrammingError,
@@ -44,6 +46,27 @@ from embeint_htf_station.stages.base import StageLogger
 
 ADAPTER_CONFIGS = {"jlink": "interface/jlink.cfg", "cmsis-dap": "interface/cmsis-dap.cfg"}
 _IMAGE_TYPES = {".hex": "ihex", ".ihex": "ihex", ".bin": "bin", ".elf": "elf", ".s19": "s19", ".srec": "s19"}
+# OpenOCD 0.12 src/flash/nor: these write handlers program without an
+# erase. Other drivers (e.g. at91sam3) issue erase-and-write internally.
+_NO_ERASE_DRIVERS = {
+    "target/stm32f4x.cfg": "stm32f2x",
+    "target/stm32l4x.cfg": "stm32l4x",
+    "target/nrf52.cfg": "nrf5",
+}
+
+
+def _require_driver(driver: str) -> str:
+    # Check the actual banks in the same invocation. A local script can
+    # shadow the stock script or enable additional, unaudited flash banks.
+    return (
+        "set htf_banks [flash list]; "
+        "if {![llength $htf_banks]} {error {no flash banks for no-erase programming}}; "
+        "foreach htf_bank $htf_banks {"
+        f"if {{[dict get $htf_bank driver] ne {{{driver}}}}} "
+        "{error {unexpected flash driver for no-erase programming}}}"
+    )
+
+
 _ERASE_ALL_BANKS = (
     "set htf_banks {}; set htf_i 0; "
     "foreach htf_bank [flash list] {"
@@ -65,7 +88,7 @@ CAPABILITIES = Capabilities(
     image_suffixes=frozenset(_IMAGE_TYPES),
     families=("Targets with an OpenOCD target script and flash driver (target_config)",),
     notes=(
-        "Never uses OpenOCD's program helper, which always erases.",
+        "No erase requires a reviewed target script and matching drivers on every flash bank.",
         "touched_ranges lets the flash driver erase the sectors the image covers.",
         "erase all covers main flash banks (*.flash) only, never OTP/UICR/info banks.",
         "adapter serial is required; target_config names the OpenOCD target script.",
@@ -104,6 +127,10 @@ class OpenOcdBackend(CliBackend):
             )
         if not self.programmer.target_config:
             raise ProgrammingError("backend openocd requires target_config (e.g. target/stm32f4x.cfg)")
+        if self.programmer.target_config not in _NO_ERASE_DRIVERS:
+            self.capabilities = replace(
+                CAPABILITIES, program_erase_modes=CAPABILITIES.program_erase_modes - {EraseMode.NONE},
+            )
         transport = (self.programmer.transport or "swd").lower()
         if transport not in {"swd", "jtag"}:
             raise ProgrammingError(f"backend openocd supports transport swd or jtag, not {transport}")
@@ -141,10 +168,21 @@ class OpenOcdBackend(CliBackend):
         offset = f"0x{request.load_address:08X}" if request.load_address is not None else "0"
         return f"{_tcl_path(request.image)} {offset} {kind}"
 
+    def no_erase_message(self) -> str:
+        return (
+            "OpenOCD cannot guarantee programming without erasing for this target_config; "
+            f"use one of {', '.join(_NO_ERASE_DRIVERS)} or explicitly set erase_mode: touched_ranges or all"
+        )
+
     def program_command(self, request: ProgramRequest) -> tuple[str, ...]:
         image = self._image_args(request)
         steps = ["reset init"]
-        if request.erase is EraseMode.ALL:
+        if request.erase is EraseMode.NONE:
+            driver = _NO_ERASE_DRIVERS.get(self.programmer.target_config or "") if self.programmer else None
+            if driver is None:
+                raise EraseRequiredError(self.no_erase_message())
+            steps.append(_require_driver(driver))
+        elif request.erase is EraseMode.ALL:
             steps.append(_ERASE_ALL_BANKS)
         steps.append(f"flash write_image erase {image}" if request.erase is EraseMode.TOUCHED_RANGES
                      else f"flash write_image {image}")

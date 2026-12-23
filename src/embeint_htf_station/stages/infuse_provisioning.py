@@ -105,12 +105,13 @@ class InfuseProvisioningStage:
                     f"prepared UICR {write.name}: address=0x{write.address:08X}, width={write.width_bits}, value=0x{write.value:X}",
                 )
 
-            # Same explicit erase policy as firmware_flash: no erase unless requested.
-            await backend.program(program_request(self._settings, hex_path, backend, context), logger)
-            # Later programming stages in this run must not write or erase what was provisioned.
+            # Snapshot earlier guards first. A timeout or failed verify can follow a
+            # successful write, so protect this attempt before handing off to the tool.
+            request = program_request(self._settings, hex_path, backend, context)
             for write in writes:
                 context.protect_region(f"{self._settings.name}:{write.name}", write.address,
                                        write.address + write.width_bits // 8)
+            await backend.program(request, logger)
             outcome = "passed"
             await logger.log("info", "stage passed")
         except (InfuseProvisioningError, IdPoolError, ProgrammingError, OSError) as exc:

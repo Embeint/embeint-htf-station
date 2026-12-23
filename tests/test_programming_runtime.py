@@ -399,3 +399,87 @@ async def test_hardware_id_on_legacy_jlink_keeps_jlinkexe_reader_for_non_nordic_
     )
     assert (await stage.run(Logger(), StageContext("DUT"))).outcome == "passed"
     assert seen == [("STM32L476RG", 0x1FFF7590, 1)]
+
+
+@pytest.mark.parametrize("fields", [
+    "erase_mode: all, eraseMode: none",
+    "chipEraseMode: ERASE_NONE, chip_erase_mode: ERASE_ALL",
+    "efuse_burn: true, efuseBurn: false",
+    "protectedRegions: [{address: 0, size: 4}], protected_regions: []",
+    "load_address: 0, loadAddress: 1024",
+    "reset_after: true, resetAfter: false",
+])
+def test_conflicting_programming_aliases_are_rejected(fields: str) -> None:
+    from embeint_htf_station.config import parse_stage_settings_from_yaml_text
+
+    with pytest.raises(ConfigError, match="sets both"):
+        parse_stage_settings_from_yaml_text("stages: [{name: flash, " + fields + "}]")
+
+
+@pytest.mark.parametrize("key", ["chip_erase_mode", "chipEraseMode"])
+def test_explicit_no_erase_is_distinct_from_omission(key: str) -> None:
+    from embeint_htf_station.config import parse_stage_settings_from_yaml_text
+
+    backend = NrfutilBackend(None, FakeRunner())
+    stage = parse_stage_settings_from_yaml_text("stages: [{name: flash, erase_mode: all, " + key + ": ERASE_NONE}]")[0]
+    with pytest.raises(ProgrammingError, match="conflicts"):
+        resolve_erase(stage, backend)
+    implicit = parse_stage_settings_from_yaml_text("stages: [{name: flash, erase_mode: all}]")[0]
+    assert resolve_erase(implicit, backend) == (EraseMode.ALL, None)
+    assert resolve_erase(StageSettings.model_validate_json(implicit.model_dump_json()), backend) == (EraseMode.ALL, None)
+    with pytest.raises(ProgrammingError, match="conflicts"):
+        resolve_erase(StageSettings.model_validate_json(stage.model_dump_json()), backend)
+
+
+async def test_shared_serial_port_is_locked_for_the_entire_stage() -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from embeint_htf_station.stages.base import StageResult
+    from embeint_htf_station.stations.basic import BasicStation
+
+    entered = asyncio.Event()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    order = []
+
+    class Publisher:
+        async def publish(self, topic, payload, qos):
+            if "blocked" in payload:
+                blocked.set()
+
+    class SimulatedStage:
+        def __init__(self, settings):
+            self.name = settings.name
+
+        async def run(self, logger, context):
+            order.append(self.name)
+            entered.set()
+            await release.wait()
+            now = datetime.now(UTC)
+            return StageResult(self.name, "passed", now, now)
+
+    alias = ESP.model_copy(update={"name": "alias"})
+    station = BasicStation(Settings(org_id="org", station_id="station", programmers=(ESP, alias)),
+                           stage_factories={"test": SimulatedStage})
+
+    async def run(lane, programmer):
+        stage = StageSettings(name=lane, kind="test", programmer=programmer.name)
+        return await station._run_test(Publisher(), lane, str(uuid4()), stages=[stage], lane=lane)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        first = group.create_task(run("left", ESP))
+        await entered.wait()
+        second = group.create_task(run("right", alias))
+        await blocked.wait()
+        assert order == ["left"]
+        release.set()
+    assert first.result().outcome == second.result().outcome == "passed"
+    assert order == ["left", "right"]
+
+
+async def test_standalone_erase_rejects_explicit_nordic_no_erase() -> None:
+    runner = FakeRunner()
+    settings = StageSettings(name="erase", kind="mcu_erase", erase_mode="all", chip_erase_mode="ERASE_NONE")
+    result = await McuEraseStage(settings, {}, runner).run(Logger(), StageContext("DUT"))
+    assert result.outcome == "failed" and runner.commands == []

@@ -123,13 +123,11 @@ class CliBackend:
             except ProgrammingError as exc:
                 if not guarded:
                     raise
-                if self.requires_segments or request.protected_regions or request.erase is not EraseMode.NONE:
-                    cause = ("protected_regions are configured" if request.protected_regions
-                             else "ranges written earlier in this run are protected")
-                    raise ProgrammingError(
-                        f"{cause}, so {request.image.name} must be checked before writing, but it cannot be: {exc}",
-                    ) from None
-                segments = None  # only run-recorded regions and no erase: see ProgramRequest.recorded_regions
+                cause = ("protected_regions are configured" if request.protected_regions
+                         else "ranges written earlier in this run are protected")
+                raise ProgrammingError(
+                    f"{cause}, so {request.image.name} must be checked before writing, but it cannot be: {exc}",
+                ) from None
         if guarded and segments is not None:
             self.check_written_regions([segment.region for segment in segments], guarded, request.erase)
         return segments
@@ -142,15 +140,7 @@ class CliBackend:
 
     async def _prepare(self, request: ProgramRequest, logger: StageLogger) -> tuple[images.Segment, ...] | None:
         """Run the request checks (which may parse a large image) off the event loop."""
-        segments = await asyncio.to_thread(self._check_program_request, request)
-        if segments is None and request.recorded_regions:
-            names = ", ".join(region.describe() for region in request.recorded_regions)
-            await logger.log(
-                "warning",
-                f"cannot read the address layout of {request.image.name}, so it is not checked against ranges "
-                f"written earlier in this run ({names}); no erase is requested, so nothing else is erased",
-            )
-        return segments
+        return await asyncio.to_thread(self._check_program_request, request)
 
     def erase_granularity(self) -> int | None:
         if self.capabilities.erase_granularity is not None:
@@ -228,4 +218,3 @@ class CliBackend:
                     f"read 0x{actual[mismatch]:02X}, expected 0x{segment.data[mismatch]:02X}",
                 )
         await logger.log("info", f"verified {sum(len(s.data) for s in segments)} bytes by readback")
-

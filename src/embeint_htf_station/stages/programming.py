@@ -50,10 +50,12 @@ def resolve_erase(settings: StageSettings, backend: ProgrammingBackend) -> tuple
     chip = settings.chip_erase_mode
     if settings.erase_mode is not None:
         erase = EraseMode(settings.erase_mode)
-        if chip != "ERASE_NONE" and NORDIC_TO_GENERIC.get(chip) is not erase:
+        if "chip_erase_mode" in settings.model_fields_set and NORDIC_TO_GENERIC.get(chip) is not erase:
             raise ProgrammingStageError(
                 f"erase_mode {erase.value} conflicts with chip_erase_mode {chip}; set only one",
             )
+        if chip != "ERASE_NONE" and backend.name != "nrfutil":
+            return erase, chip
         return erase, None
     if chip == "ERASE_NONE":
         return EraseMode.NONE, None
@@ -203,6 +205,8 @@ class McuEraseStage(_BackendStage):
         mode = self._settings.erase_mode
         if mode is None or mode == "none":
             raise ProgrammingStageError("mcu_erase requires an explicit erase_mode (all)")
+        if "chip_erase_mode" in self._settings.model_fields_set:
+            raise ProgrammingStageError("mcu_erase accepts only erase_mode: all; remove chip_erase_mode")
         reject_destructive_with_protected(self._settings, context, "mcu_erase")
         backend = self._backend()
         await logger.log("info", backend.describe())
@@ -230,4 +234,3 @@ class NrfutilDeviceRecoverStage(McuRecoverStage):
 
 class NrfutilDeviceResetStage(McuResetStage):
     required_backend = "nrfutil"
-
